@@ -3,7 +3,7 @@ import unittest
 
 import numpy as np
 
-from stereo.geometry import parallel_camera_calibration, rig_frame_from_calibration
+from stereo.geometry import parallel_camera_calibration, project_points, rig_frame_from_calibration
 from stereo.hand_tracker import (
     HAND_WRIST,
     INDEX_MCP,
@@ -24,6 +24,7 @@ from stereo.hand_tracker import (
     compute_hand_open_deg,
     compute_hand_roi,
     compute_wrist_roll_deg,
+    extract_hand_in_roi,
 )
 
 
@@ -171,6 +172,110 @@ class HandTrackerTests(unittest.TestCase):
         self.assertLessEqual(x1, 1280)
         self.assertLessEqual(y1, 720)
         self.assertGreater(x1 - x0, 100)
+
+    def test_wrist_roll_stays_stable_across_full_elbow_flexion_at_angled_torso(self):
+        eye = np.eye(3)
+        for torso_yaw in (-45.0, 0.0, 45.0):
+            cy, sy = math.cos(math.radians(torso_yaw)), math.sin(math.radians(torso_yaw))
+            R_torso = np.array([[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]])
+            shoulder_line = R_torso @ np.array([0.38, 0.0, 0.0])
+
+            for side_sign in (-1.0, 1.0):
+                u_inward_true = -side_sign * (R_torso @ np.array([1.0, 0.0, 0.0]))
+                for flex in range(0, 180, 15):
+                    rad = math.radians(flex)
+                    u_f = R_torso @ np.array([0.0, math.cos(rad), -math.sin(rad)])
+                    u_plane_up = -side_sign * np.cross(u_f, u_inward_true)
+                    for target_roll in (0.0, 45.0, 90.0, 135.0, 180.0):
+                        rr = math.radians(target_roll)
+                        k = math.cos(rr) * u_inward_true + math.sin(rr) * u_plane_up
+                        pts = np.zeros((21, 3), dtype=np.float64)
+                        pts[HAND_WRIST] = np.zeros(3)
+                        pts[INDEX_MCP] = 0.08 * u_f + 0.035 * k
+                        pts[MIDDLE_MCP] = 0.08 * u_f + 0.012 * k
+                        pts[RING_MCP] = 0.08 * u_f - 0.012 * k
+                        pts[PINKY_MCP] = 0.08 * u_f - 0.035 * k
+                        got = compute_wrist_roll_deg(
+                            pts,
+                            eye,
+                            forearm_dir_rig=u_f,
+                            side_sign=side_sign,
+                            shoulder_line_rig=shoulder_line,
+                        )
+                        self.assertIsNotNone(got)
+                        self.assertAlmostEqual(
+                            got,
+                            target_roll,
+                            delta=1.5,
+                            msg=f"torso={torso_yaw} side={side_sign} flex={flex} roll={target_roll}",
+                        )
+
+    def test_stereo_triangulated_knuckles_beat_corrupted_monocular_z(self):
+        calib = parallel_camera_calibration((1280, 720), (1280, 720), baseline_m=0.25)
+        rig = rig_frame_from_calibration(calib)
+        tracker = StereoHandTracker(calib, rig)
+
+        forearm = np.array([0.0, 0.0, -1.0])
+        hand_origin_rig = np.array([-0.15, 0.05, 1.10])
+        for target_roll in (10.0, 55.0, 90.0, 140.0, 175.0):
+            pts_rig = _make_hand_world(curl=0.5, roll_deg=target_roll, side_sign=-1.0, forearm_dir=forearm)
+            pts_world_rig = pts_rig + hand_origin_rig[None, :]
+            pts_cam1 = rig.to_cam1(pts_world_rig)
+            px1 = project_points(calib, pts_cam1, 1)
+            px2 = project_points(calib, pts_cam1, 2)
+
+            # Intentionally corrupt monocular world_pts with a completely wrong roll (180 - target)
+            bad_world = _make_hand_world(curl=0.5, roll_deg=180.0 - target_roll, side_sign=-1.0, forearm_dir=forearm)
+            obs0 = HandObservation(camera_num=1, world_pts=bad_world, image_xy=px1, score=1.0)
+            obs1 = HandObservation(camera_num=2, world_pts=bad_world, image_xy=px2, score=1.0)
+
+            m = tracker.update(
+                obs0,
+                obs1,
+                forearm_dir_rig=forearm,
+                arm="right",
+                timestamp=float(target_roll),
+                use_filter=False,
+            )
+            self.assertEqual(m.source, "hands-stereo")
+            self.assertAlmostEqual(m.wrist_roll_deg, target_roll, delta=1.5)
+
+    def test_extract_hand_in_roi_picks_hand_near_pose_wrist(self):
+        class _Lm:
+            def __init__(self, x, y, z=0.0):
+                self.x, self.y, self.z = x, y, z
+
+        class _HandList:
+            def __init__(self, wx, wy):
+                self.landmark = [_Lm(wx, wy, 0.0) for _ in range(21)]
+                self.landmark[MIDDLE_MCP] = _Lm(wx, wy - 0.2, 0.0)
+
+        class _FakeHands:
+            def __init__(self, hands):
+                self._hands = hands
+
+            def process(self, rgb):
+                class _Res:
+                    pass
+
+                r = _Res()
+                r.multi_hand_landmarks = self._hands
+                r.multi_hand_world_landmarks = self._hands
+                r.multi_handedness = None
+                return r
+
+        frame = np.zeros((400, 400, 3), dtype=np.uint8)
+        roi = (100, 100, 300, 300)  # 200x200 crop; center is (200, 200)
+        # Hand 0 is far away at (110, 110); Hand 1 is right on Pose wrist (205, 202)
+        fake = _FakeHands([_HandList(0.05, 0.05), _HandList(0.525, 0.51)])
+        obs = extract_hand_in_roi(fake, frame, roi, 1, pose_wrist_xy=(200.0, 200.0))
+        self.assertIsNotNone(obs)
+        self.assertAlmostEqual(obs.image_xy[HAND_WRIST, 0], 205.0, delta=1.0)
+
+        # If only a far-away hand exists, reject it cleanly
+        fake_far = _FakeHands([_HandList(0.02, 0.02)])
+        obs_far = extract_hand_in_roi(fake_far, frame, roi, 1, pose_wrist_xy=(250.0, 250.0))
+        self.assertIsNone(obs_far)
 
 
 if __name__ == "__main__":

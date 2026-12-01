@@ -232,6 +232,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Invert torso-twist direction sent on Joint.HIP",
     )
     parser.add_argument(
+        "--flip-wrist",
+        action="store_true",
+        help="Invert wrist-roll direction sent on Joint.WRIST",
+    )
+    parser.add_argument(
         "--no-uart-smooth",
         action="store_true",
         help="Disable velocity/acceleration-limited UART motion smoothing and send raw angles directly",
@@ -291,7 +296,11 @@ def main(argv: list[str] | None = None) -> int:
                 hip_sign=-1.0 if args.flip_hip else 1.0,
             )
             hip_zeroed = False
-            hand_tracker = StereoHandTracker(calib, tracker.rig)
+            hand_tracker = StereoHandTracker(
+                calib,
+                tracker.rig,
+                wrist_sign=-1.0 if args.flip_wrist else 1.0,
+            )
             state = DashboardState(arm=args.arm)
             arm_sh, arm_el, arm_wr = (
                 (LEFT_SHOULDER, LEFT_ELBOW, LEFT_WRIST)
@@ -315,18 +324,16 @@ def main(argv: list[str] | None = None) -> int:
             )
             mp_hands = mp.solutions.hands
             hands_cam0 = mp_hands.Hands(
-                static_image_mode=False,
-                max_num_hands=1,
-                model_complexity=0,
+                static_image_mode=True,
+                max_num_hands=2,
+                model_complexity=1,
                 min_detection_confidence=0.45,
-                min_tracking_confidence=0.45,
             )
             hands_cam1 = mp_hands.Hands(
-                static_image_mode=False,
-                max_num_hands=1,
-                model_complexity=0,
+                static_image_mode=True,
+                max_num_hands=2,
+                model_complexity=1,
                 min_detection_confidence=0.45,
-                min_tracking_confidence=0.45,
             )
 
             cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
@@ -396,8 +403,16 @@ def main(argv: list[str] | None = None) -> int:
 
                         roi0 = compute_hand_roi(obs0, frame_l.shape[:2], arm=args.arm)
                         roi1 = compute_hand_roi(obs1, frame_r.shape[:2], arm=args.arm)
-                        hfut0 = pool.submit(extract_hand_in_roi, hands_cam0, frame_l, roi0, 1)
-                        hfut1 = pool.submit(extract_hand_in_roi, hands_cam1, frame_r, roi1, 2)
+                        wr_obs0 = obs0.get(arm_wr)
+                        wr_obs1 = obs1.get(arm_wr)
+                        wr_xy0 = (float(wr_obs0[0]), float(wr_obs0[1])) if wr_obs0 is not None else None
+                        wr_xy1 = (float(wr_obs1[0]), float(wr_obs1[1])) if wr_obs1 is not None else None
+                        hfut0 = pool.submit(
+                            extract_hand_in_roi, hands_cam0, frame_l, roi0, 1, pose_wrist_xy=wr_xy0
+                        )
+                        hfut1 = pool.submit(
+                            extract_hand_in_roi, hands_cam1, frame_r, roi1, 2, pose_wrist_xy=wr_xy1
+                        )
                         hand0 = hfut0.result()
                         hand1 = hfut1.result()
 
@@ -409,12 +424,20 @@ def main(argv: list[str] | None = None) -> int:
                             if (el is not None and wr is not None)
                             else None
                         )
+                        l_sh = stereo.joints.get(LEFT_SHOULDER)
+                        r_sh = stereo.joints.get(RIGHT_SHOULDER)
+                        shoulder_line = (
+                            (l_sh.xyz_rig - r_sh.xyz_rig)
+                            if (l_sh is not None and r_sh is not None)
+                            else None
+                        )
                         hand_metrics = hand_tracker.update(
                             hand0,
                             hand1,
                             forearm_dir_rig=forearm_dir,
                             arm=args.arm,
                             timestamp=t_rel,
+                            shoulder_line_rig=shoulder_line,
                             use_filter=state.use_filter,
                         )
 
