@@ -458,20 +458,13 @@ def render_3d_viewport(
         cv2.circle(canvas, (ux, uy), r + 1, (14, 16, 20), cv2.FILLED, cv2.LINE_AA)
         cv2.circle(canvas, (ux, uy), r, _joint_color(j), cv2.FILLED, cv2.LINE_AA)
 
-    # Minimal 1-line readout at top-left
+    # Fixed-column telemetry bar at top so every value stays at the exact same pixel position.
+    bar_h = 44
+    cv2.rectangle(canvas, (0, 0), (VIEW3D_W, bar_h), (12, 14, 18), cv2.FILLED)
+    cv2.line(canvas, (0, bar_h), (VIEW3D_W, bar_h), (38, 44, 54), 1)
+
     active_arm = stereo.left_arm if state.arm == "left" else stereo.right_arm
     arm_tag = "L" if state.arm == "left" else "R"
-    parts = [f"[{state.orbit.preset_name} {arm_tag}]"]
-    if active_arm.upper_arm_cm is not None:
-        parts.append(f"Up {active_arm.upper_arm_cm:.1f}cm")
-    if active_arm.forearm_cm is not None:
-        parts.append(f"Fa {active_arm.forearm_cm:.1f}cm")
-    if active_arm.hip_yaw_deg is not None:
-        parts.append(f"Hip {active_arm.hip_yaw_deg:.0f}")
-    if active_arm.elevation_deg is not None:
-        parts.append(f"Sh {active_arm.elevation_deg:.0f}")
-    if active_arm.elbow_flexion_deg is not None:
-        parts.append(f"El {active_arm.elbow_flexion_deg:.0f}")
     wrist_roll = (
         hand_metrics.wrist_roll_deg
         if hand_metrics is not None and hand_metrics.wrist_roll_deg is not None
@@ -482,20 +475,68 @@ def render_3d_viewport(
         if hand_metrics is not None and hand_metrics.hand_open_deg is not None
         else active_arm.hand_open_deg
     )
-    if wrist_roll is not None:
-        parts.append(f"Roll {wrist_roll:.0f}")
-    if hand_open is not None:
-        parts.append(f"Hnd {hand_open:.0f}")
-    if math.isfinite(stereo.median_ray_gap_mm):
-        parts.append(f"gap {stereo.median_ray_gap_mm:.1f}mm")
-    parts.append(f"{fps:.0f} fps")
-    if not state.use_filter:
-        parts.append("RAW")
-    if any(j.source == "ray+bone" for j in stereo.joints.values()):
-        parts.append("1-CAM")
+    is_1cam = any(j.source == "ray+bone" for j in stereo.joints.values())
+    mode_val = "RAW" if not state.use_filter else ("1-CAM" if is_1cam else "STEREO")
+    mode_col = (110, 210, 255) if not state.use_filter else (_COLOR_HANDOVER if is_1cam else _COLOR_STEREO)
 
-    hud_line = "  |  ".join(parts)
-    cv2.putText(canvas, hud_line, (14, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (220, 228, 235), 1, cv2.LINE_AA)
+    def _deg_cell(val: float | None) -> tuple[str, tuple[int, int, int]]:
+        if val is None or not math.isfinite(val):
+            return ("--", (95, 104, 116))
+        return (f"{val:3.0f} deg", (235, 242, 248))
+
+    def _metric_cell(val: float | None, unit: str) -> tuple[str, tuple[int, int, int]]:
+        if val is None or not math.isfinite(val):
+            return ("--", (95, 104, 116))
+        return (f"{val:4.1f} {unit}", (195, 206, 218))
+
+    hip_s, hip_c = _deg_cell(active_arm.hip_yaw_deg)
+    sh_s, sh_c = _deg_cell(active_arm.elevation_deg)
+    el_s, el_c = _deg_cell(active_arm.elbow_flexion_deg)
+    rl_s, rl_c = _deg_cell(wrist_roll)
+    hd_s, hd_c = _deg_cell(hand_open)
+    up_s, up_c = _metric_cell(active_arm.upper_arm_cm, "cm")
+    fa_s, fa_c = _metric_cell(active_arm.forearm_cm, "cm")
+    gp_s, gp_c = _metric_cell(stereo.median_ray_gap_mm, "mm")
+
+    # (x_left, label, value, value_color, is_joint)
+    hud_columns: tuple[tuple[int, str, str, tuple[int, int, int], bool], ...] = (
+        (14, "VIEW", f"{state.orbit.preset_name} {arm_tag}", (185, 198, 212), False),
+        (134, "HIP", hip_s, hip_c, True),
+        (244, "SHOULDER", sh_s, sh_c, True),
+        (354, "ELBOW", el_s, el_c, True),
+        (464, "WRIST ROLL", rl_s, rl_c, True),
+        (584, "HAND", hd_s, hd_c, True),
+        (712, "UPPER", up_s, up_c, False),
+        (824, "FOREARM", fa_s, fa_c, False),
+        (940, "RAY GAP", gp_s, gp_c, False),
+        (1056, "FPS", f"{fps:2.0f}", (195, 206, 218), False),
+        (1144, "TRACK", mode_val, mode_col, False),
+    )
+
+    cv2.line(canvas, (122, 6), (122, bar_h - 6), (38, 44, 54), 1)
+    cv2.line(canvas, (696, 6), (696, bar_h - 6), (38, 44, 54), 1)
+
+    for col_x, label, value, val_color, is_joint in hud_columns:
+        cv2.putText(
+            canvas,
+            label,
+            (col_x, 15),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.34,
+            (130, 145, 162),
+            1,
+            cv2.LINE_AA,
+        )
+        cv2.putText(
+            canvas,
+            value,
+            (col_x, 36),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.52 if is_joint else 0.46,
+            val_color,
+            1,
+            cv2.LINE_AA,
+        )
 
     # Subtle 1-line bottom footer
     cv2.rectangle(canvas, (0, VIEW3D_H - 26), (VIEW3D_W, VIEW3D_H), (12, 14, 18), cv2.FILLED)
