@@ -63,8 +63,8 @@ void ADC_Init(void)
   adc_init_struct.Overrun               = ADC_OVR_DATA_OVERWRITTEN;
   adc_init_struct.SamplingTimeCommon    = ADC_SAMPLETIME_1CYCLE_5;
 
-  adc_handle.Init     = adc_init_struct;
   adc_handle.Instance = ADC1;
+  adc_handle.Init     = adc_init_struct;
 
   HAL_ADC_Init(&adc_handle);
   HAL_ADCEx_Calibration_Start(&adc_handle);
