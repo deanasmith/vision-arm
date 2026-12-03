@@ -28,6 +28,7 @@
 #include "stm32f0xx_hal_tim.h"
 #include "main.h"
 #include "power_supply.h"
+#include "motor_protection.h"
 
 /* Private includes ----------------------------------------------------------*/
 
@@ -92,6 +93,7 @@ int main(void)
   MX_GPIO_Init();
   GPIO_Init();
   USART_Init();
+  ADC_Init();
   TIM1_Init();
   TIM3_Init();
   configure_timers();
@@ -244,6 +246,7 @@ static void GPIO_Init(void)
   __HAL_RCC_GPIOC_CLK_ENABLE();
 
   USART3_GPIO_Init();
+  ADC_GPIO_Init();
   TIM1_GPIO_Init();
   TIM3_GPIO_Init();
   PSU_GPIO_Init();
