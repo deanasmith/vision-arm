@@ -35,13 +35,25 @@
 /* Private typedef -----------------------------------------------------------*/
 
 /* Private define ------------------------------------------------------------*/
+#define HIP_TIM_HANDLE       (tim1_handle)
+#define HAND_TIM_HANDLE      (tim3_handle)
+#define ELBOW_TIM_HANDLE     (tim3_handle)
+#define WRIST_TIM_HANDLE     (tim3_handle)
+#define SHOULDER_TIM_HANDLE  (tim3_handle)
+
+#define HIP_TIM_CHANNEL      (TIM_CHANNEL_1)
+#define HAND_TIM_CHANNEL     (TIM_CHANNEL_1)
+#define ELBOW_TIM_CHANNEL    (TIM_CHANNEL_2)
+#define WRIST_TIM_CHANNEL    (TIM_CHANNEL_3)
+#define SHOULDER_TIM_CHANNEL (TIM_CHANNEL_4)
 
 /* Private macro -------------------------------------------------------------*/
 
 /* Private variables ---------------------------------------------------------*/
 UART_HandleTypeDef uart3_handle = {0};
-TIM_HandleTypeDef tim1_handle = {0};
-TIM_HandleTypeDef tim3_handle = {0};
+TIM_HandleTypeDef  tim1_handle  = {0};
+TIM_HandleTypeDef  tim3_handle  = {0};
+
 char err_message[100];
 
 /* Private function prototypes -----------------------------------------------*/
@@ -67,6 +79,7 @@ static uint32_t parse_new_ccr(uint8_t *rx_bytes);
 static void set_duty_cycle(TIM_HandleTypeDef *htim,
                            const uint32_t ccr,
                            uint32_t channel);
+
 static int set_servo_from_uart(uint32_t uart_timeout);
 
 // Test functions
@@ -107,7 +120,7 @@ int main(void)
 
   // TODO: Send the ARR to the computer vision code on startup to let it
   // calculate duty cycle CCR values instead for faster processing
-  char tx_buffer[100];
+  char    tx_buffer[100];
   uint8_t rx_buffer[100];
 
   // FIXME: These should be global so they're not scoped to some random function
@@ -158,36 +171,36 @@ static int set_servo_from_uart(uint32_t uart_timeout)
       snprintf((char *)tx_buffer, sizeof(tx_buffer), "Joint ID is '%d' (HIP)\n", JOINT_HIP);
       HAL_UART_Transmit(&uart3_handle, (uint8_t *)tx_buffer, (size_t)strlen(tx_buffer), uart_timeout);
 
-      command.joint_handle = &tim1_handle;
-      command.joint_channel = TIM_CHANNEL_1;
+      command.joint_handle  = &HIP_TIM_HANDLE;
+      command.joint_channel = HIP_TIM_CHANNEL;
       break;
     case JOINT_HAND:
       snprintf((char *)tx_buffer, sizeof(tx_buffer), "Joint ID is '%d' (HAND)\n", JOINT_HAND);
       HAL_UART_Transmit(&uart3_handle, (uint8_t *)tx_buffer, (size_t)strlen(tx_buffer), uart_timeout);
 
-      command.joint_handle = &tim3_handle;
-      command.joint_channel = TIM_CHANNEL_1;
+      command.joint_handle  = &HAND_TIM_HANDLE;
+      command.joint_channel = HAND_TIM_CHANNEL;
       break;
     case JOINT_ELBOW:
       snprintf((char *)tx_buffer, sizeof(tx_buffer), "Joint ID is '%d' (ELBOW)\n", JOINT_ELBOW);
       HAL_UART_Transmit(&uart3_handle, (uint8_t *)tx_buffer, (size_t)strlen(tx_buffer), uart_timeout);
 
-      command.joint_handle = &tim3_handle;
-      command.joint_channel = TIM_CHANNEL_3;
+      command.joint_handle  = &ELBOW_TIM_HANDLE;
+      command.joint_channel = ELBOW_TIM_CHANNEL;
       break;
     case JOINT_WRIST:
       snprintf((char *)tx_buffer, sizeof(tx_buffer), "Joint ID is '%d' (WRIST)\n", JOINT_WRIST);
       HAL_UART_Transmit(&uart3_handle, (uint8_t *)tx_buffer, (size_t)strlen(tx_buffer), uart_timeout);
 
-      command.joint_handle = &tim3_handle;
-      command.joint_channel = TIM_CHANNEL_2;
+      command.joint_handle  = &WRIST_TIM_HANDLE;
+      command.joint_channel = WRIST_TIM_CHANNEL;
       break;
     case JOINT_SHOULDER:
       snprintf((char *)tx_buffer, sizeof(tx_buffer), "Joint ID is '%d' (SHOULDER)\n", JOINT_SHOULDER);
       HAL_UART_Transmit(&uart3_handle, (uint8_t *)tx_buffer, (size_t)strlen(tx_buffer), uart_timeout);
 
-      command.joint_handle = &tim3_handle;
-      command.joint_channel = TIM_CHANNEL_4;
+      command.joint_handle  = &SHOULDER_TIM_HANDLE;
+      command.joint_channel = SHOULDER_TIM_CHANNEL;
       break;
     default:
       err = 1;
@@ -215,7 +228,7 @@ static int set_servo_from_uart(uint32_t uart_timeout)
 /**
  * @brief Test all servos by rotating between min and max angles
  * @param ccr The target CCR for all servos. If `ccr` is NULL, a default value
- *          is used instead
+ *        is used instead
  * @retval None
  */
 static void test_servos(uint16_t *ccr)
@@ -225,12 +238,11 @@ static void test_servos(uint16_t *ccr)
   else
     test_ccr = *ccr;
 
-  set_duty_cycle(&tim1_handle, test_ccr, TIM_CHANNEL_1);
-
-  set_duty_cycle(&tim3_handle, test_ccr, TIM_CHANNEL_1);
-  set_duty_cycle(&tim3_handle, test_ccr, TIM_CHANNEL_2);
-  set_duty_cycle(&tim3_handle, test_ccr, TIM_CHANNEL_3);
-  set_duty_cycle(&tim3_handle, test_ccr, TIM_CHANNEL_4);
+  set_duty_cycle(&HIP_TIM_HANDLE,      test_ccr, HIP_TIM_CHANNEL);
+  set_duty_cycle(&HAND_TIM_HANDLE,     test_ccr, HAND_TIM_CHANNEL);
+  set_duty_cycle(&ELBOW_TIM_HANDLE,    test_ccr, ELBOW_TIM_CHANNEL);
+  set_duty_cycle(&WRIST_TIM_HANDLE,    test_ccr, WRIST_TIM_CHANNEL);
+  set_duty_cycle(&SHOULDER_TIM_HANDLE, test_ccr, SHOULDER_TIM_CHANNEL);
 }
 
 
@@ -335,6 +347,7 @@ static void USART_Init(void)
   __HAL_RCC_USART3_CLK_ENABLE();
 
   UART_InitTypeDef uart_init_struct = {0};
+
   uart_init_struct.BaudRate   = 115200U;
   uart_init_struct.WordLength = UART_WORDLENGTH_8B;
   uart_init_struct.StopBits   = UART_STOPBITS_1;
@@ -403,6 +416,7 @@ static TIM_Base_InitTypeDef get_timer_init_struct(void)
   // PSC = 14   // This is the minimum for ARR to be within the 16-bit register
   // ARR = PCLK/((PSC + 1)*f_target)  // ARR == 64000
   TIM_Base_InitTypeDef timer_init_struct = {0};
+
   timer_init_struct.Prescaler         = TIMER_PSC;
   timer_init_struct.CounterMode       = TIM_COUNTERMODE_UP;
   timer_init_struct.Period            = TIMER_ARR;
@@ -425,19 +439,18 @@ static void configure_timers(void)
   timer_config.Pulse      = TIMER_DEFAULT_CCR;
   timer_config.OCPolarity = TIM_OCPOLARITY_HIGH;
 
-  HAL_TIM_PWM_ConfigChannel(&tim1_handle, &timer_config, TIM_CHANNEL_1);
-
-  HAL_TIM_PWM_ConfigChannel(&tim3_handle, &timer_config, TIM_CHANNEL_1);
-  HAL_TIM_PWM_ConfigChannel(&tim3_handle, &timer_config, TIM_CHANNEL_2);
-  HAL_TIM_PWM_ConfigChannel(&tim3_handle, &timer_config, TIM_CHANNEL_3);
-  HAL_TIM_PWM_ConfigChannel(&tim3_handle, &timer_config, TIM_CHANNEL_4);
+  HAL_TIM_PWM_ConfigChannel(&HIP_TIM_HANDLE,      &timer_config, HIP_TIM_CHANNEL);
+  HAL_TIM_PWM_ConfigChannel(&HAND_TIM_HANDLE,     &timer_config, HAND_TIM_CHANNEL);
+  HAL_TIM_PWM_ConfigChannel(&ELBOW_TIM_HANDLE,    &timer_config, ELBOW_TIM_CHANNEL);
+  HAL_TIM_PWM_ConfigChannel(&WRIST_TIM_HANDLE,    &timer_config, WRIST_TIM_CHANNEL);
+  HAL_TIM_PWM_ConfigChannel(&SHOULDER_TIM_HANDLE, &timer_config, SHOULDER_TIM_CHANNEL);
 }
 
 
 /**
  * @brief Parses the second and third bytes of a buffer as a 16-bit integer
  * @note The two bytes are assumed to be in big endian order (`buffer[1]` holds
- *        the MSBs and `buffer[2]` holds the LSBs)
+ *       the MSBs and `buffer[2]` holds the LSBs)
  * @param buffer The buffer to parse the seconds and third bytes of
  * @retval The bitwise concatenation of the second and third bytes of `buffer`
  */
@@ -455,7 +468,7 @@ static uint32_t parse_new_ccr(uint8_t *buffer)
  * @param htim TIM PWM handle
  * @param ccr The new CCR value for the timer
  * @param channel The channel to set the duty cycle for. See @ref
- *          HAL_TIM_PWM_ConfigChannel for valid values
+ *        HAL_TIM_PWM_ConfigChannel for valid values
  *
  * @retval None
  */
@@ -465,8 +478,8 @@ static void set_duty_cycle(TIM_HandleTypeDef *htim,
 {
   TIM_OC_InitTypeDef timer_config = {0};
 
-  timer_config.OCMode = TIM_OCMODE_PWM1;
-  timer_config.Pulse  = ccr;
+  timer_config.OCMode     = TIM_OCMODE_PWM1;
+  timer_config.Pulse      = ccr;
   timer_config.OCPolarity = TIM_OCPOLARITY_HIGH;
 
   HAL_TIM_PWM_ConfigChannel(htim, &timer_config, channel);

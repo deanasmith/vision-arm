@@ -20,9 +20,9 @@ void PSU_TogglePower(void);
 bool PSU_CheckPowerGood(void);
 
 #define PSU_DC_OK_GPIO_Port GPIOC
-#define PSU_DC_OK_Pin GPIO_PIN_10
+#define PSU_DC_OK_Pin       GPIO_PIN_10
 
 #define PSU_REMOTE_CONTROL_GPIO_Port GPIOC
-#define PSU_REMOTE_CONTROL_Pin GPIO_PIN_11
+#define PSU_REMOTE_CONTROL_Pin       GPIO_PIN_11
 
 #endif // __POWER_SUPPLY_H
