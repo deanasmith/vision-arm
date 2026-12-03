@@ -207,6 +207,7 @@ class PlaybackWorker(QThread):
         super().__init__()
         self.setStackSize(8 * 1024 * 1024)
         self.json_file = json_file
+        self.store = store
         self.port = port
         self.baud = baud
         self._sender_factory = sender_factory or AngleSender
@@ -887,7 +888,7 @@ class VisionControlPanel(QMainWindow):
         filename, _ = QFileDialog.getSaveFileName(
             self,
             "Save Motion Sequence",
-            "my_custom_motion.json",
+            self.store.default_save_path(),
             "JSON Files (*.json);;All Files (*)",
         )
 
@@ -907,8 +908,8 @@ class VisionControlPanel(QMainWindow):
     # --- Library & Playback -------------------------------------------------
     def load_existing_motions(self):
         self.library_list.clear()
-        for filepath in sorted(glob.glob("*.json")):
-            self.add_motion_button(filepath)
+        for filepath in self.store.list_motions():
+            self.add_motion_button(str(filepath))
 
     def add_motion_button(self, filepath: str):
         display_name = Path(filepath).stem
