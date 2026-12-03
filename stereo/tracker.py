@@ -182,6 +182,8 @@ class StereoFrame:
     median_reproj_px: float
     median_sampson_px: float
     board_check: BoardCheckResult | None = None
+    torso_shoulder_dir_rig: np.ndarray | None = None
+    torso_yaw_source: str = "none"
 
 
 def _quality_tier(ray_gap_mm: float, mean_reproj_px: float, sampson_px: float) -> str:
@@ -746,6 +748,8 @@ class StereoPoseTracker:
         self.calib = calib
         self.config = config or StereoConfig()
         self.rig = rig_frame_from_calibration(calib)
+        self._R_cam1_to_rig = np.asarray(self.rig.R_cam1_to_rig, dtype=np.float64)
+        self._R_cam2_to_rig = self._R_cam1_to_rig @ np.asarray(calib.R, dtype=np.float64).T
         self.filter_3d = OneEuro3D(min_cutoff=1.1, beta=1.8, d_cutoff=1.0)
         self.bone_model = BoneLengthModel()
         self._prev_rig: dict[int, np.ndarray] = {}
@@ -753,12 +757,14 @@ class StereoPoseTracker:
         self._prev_joint: dict[int, StereoJoint] = {}
         self._prev_source: dict[int, str] = {}
         self._prev_hip_yaw: dict[str, float | None] = {"left": None, "right": None}
-        self._torso_yaw_filter = OneEuro1D(min_cutoff=1.2, beta=0.02, d_cutoff=1.0, max_jump=120.0, max_gap_s=0.6)
+        self._torso_yaw_filter = OneEuro1D(min_cutoff=1.3, beta=0.03, d_cutoff=1.0, max_jump=120.0, max_gap_s=0.8)
         self._torso_yaw_unwrapped: float | None = None
         self._torso_yaw_ts: float = -1e9
         self._torso_neutral_yaw_deg: float = 0.0
         self._torso_neutral_set: bool = False
         self._torso_spike_streak: int = 0
+        self._torso_yaw_source: str = "none"
+        self._torso_shoulder_dir_rig: np.ndarray | None = None
         self._hip_gain = float(hip_gain)
         self._hip_sign = float(hip_sign)
         self._charuco: CharucoHelper | None = None
@@ -774,17 +780,103 @@ class StereoPoseTracker:
         self._torso_spike_streak = 0
         return self._torso_neutral_yaw_deg
 
+    @staticmethod
+    def _world_shoulder_yaw_deg(
+        world_pts: np.ndarray | None,
+        vis_map: dict[int, float],
+        R_cam_to_rig: np.ndarray,
+        *,
+        swapped: bool = False,
+        min_vis: float = 0.35,
+    ) -> tuple[float, float] | None:
+        if world_pts is None or world_pts.shape[0] <= RIGHT_SHOULDER:
+            return None
+        l_idx, r_idx = (RIGHT_SHOULDER, LEFT_SHOULDER) if swapped else (LEFT_SHOULDER, RIGHT_SHOULDER)
+        w_l = world_pts[l_idx]
+        w_r = world_pts[r_idx]
+        if not (np.all(np.isfinite(w_l)) and np.all(np.isfinite(w_r))):
+            return None
+        vis_l = vis_map.get(LEFT_SHOULDER, 0.0)
+        vis_r = vis_map.get(RIGHT_SHOULDER, 0.0)
+        vis_min = min(float(vis_l), float(vis_r))
+        if vis_min < min_vis:
+            return None
+        v_rig = R_cam_to_rig @ (w_l - w_r)
+        if math.hypot(float(v_rig[0]), float(v_rig[2])) < 0.08:
+            return None
+        return float(np.degrees(math.atan2(float(v_rig[2]), float(v_rig[0])))), vis_min
+
+    @staticmethod
+    def _circular_weighted_mean_deg(samples: list[tuple[float, float]]) -> float | None:
+        if not samples:
+            return None
+        s = sum(w * math.sin(math.radians(a)) for a, w in samples)
+        c = sum(w * math.cos(math.radians(a)) for a, w in samples)
+        if math.hypot(s, c) < 1e-6:
+            return None
+        return float(np.degrees(math.atan2(s, c)))
+
     def _update_torso_twist(
         self,
         joints: dict[int, StereoJoint],
         timestamp: float,
         *,
         use_filter: bool,
+        world_left: np.ndarray | None = None,
+        world_right: np.ndarray | None = None,
+        left_vis: dict[int, float] | None = None,
+        right_vis: dict[int, float] | None = None,
+        right_swapped: bool = False,
     ) -> float | None:
-        """Compute clean 1:1 torso twist angle in [0, 180] deg (90 deg = neutral)."""
+        """Compute clean 1:1 torso twist angle in [0, 180] deg (90 deg = neutral).
+
+        Inverse-variance fuses dual-camera MediaPipe Pose 3D world shoulder yaw
+        (unaffected by narrow stereo baselines or distant Z noise) with calibrated
+        stereo shoulder triangulation weighted by its exact Cramér-Rao yaw std.
+        """
+        # 1. Dual-camera Pose world shoulder yaw rotated into the rig frame.
+        w0 = self._world_shoulder_yaw_deg(
+            world_left, left_vis or {}, self._R_cam1_to_rig, swapped=False
+        )
+        w1 = self._world_shoulder_yaw_deg(
+            world_right, right_vis or {}, self._R_cam2_to_rig, swapped=right_swapped
+        )
+        world_yaw: float | None = None
+        world_sigma: float = float("inf")
+        world_src = "none"
+        has_recent_prior = (
+            self._torso_yaw_unwrapped is not None
+            and (timestamp - self._torso_yaw_ts) <= 0.80
+        )
+
+        if w0 is not None and w1 is not None:
+            y0, v0 = w0
+            y1, v1 = w1
+            diff01 = abs(_wrap_deg_180(y0 - y1))
+            if diff01 <= 35.0:
+                world_yaw = self._circular_weighted_mean_deg([(y0, v0), (y1, v1)])
+                world_sigma = 4.5 + 0.25 * diff01
+                world_src = "world-2"
+            elif has_recent_prior:
+                d0 = abs(_wrap_deg_180(y0 - self._torso_yaw_unwrapped))
+                d1 = abs(_wrap_deg_180(y1 - self._torso_yaw_unwrapped))
+                if d0 <= 25.0 and d1 > 45.0 and v0 >= 0.70:
+                    world_yaw, world_sigma, world_src = y0, 10.0, "world-1"
+                elif d1 <= 25.0 and d0 > 45.0 and v1 >= 0.70:
+                    world_yaw, world_sigma, world_src = y1, 10.0, "world-1"
+        elif w0 is not None or w1 is not None:
+            yc, vc = w0 if w0 is not None else w1
+            if vc >= 0.50 and (
+                not has_recent_prior
+                or abs(_wrap_deg_180(yc - self._torso_yaw_unwrapped)) <= 35.0
+            ):
+                world_yaw, world_sigma, world_src = yc, 9.0, "world-1"
+
+        # 2. Calibrated stereo shoulder yaw with exact Cramér-Rao geometric yaw std.
         ls = joints.get(LEFT_SHOULDER)
         rs = joints.get(RIGHT_SHOULDER)
-        measured_yaw: float | None = None
+        stereo_yaw: float | None = None
+        stereo_sigma: float = float("inf")
         if (
             ls is not None
             and rs is not None
@@ -801,11 +893,48 @@ class StereoPoseTracker:
             else:
                 span_ok = 0.26 <= span_m <= 0.50
             if span_ok and horiz_span >= 0.18:
-                cand_yaw = float(np.degrees(math.atan2(float(v_sh[2]), float(v_sh[0]))))
-                # Once zeroed, ignore >100 deg backward-facing or 180-deg L/R flip measurements
-                # so the angle never crosses the +-180 deg branch cut or winds up by 360 deg.
-                if not self._torso_neutral_set or abs(_wrap_deg_180(cand_yaw - self._torso_neutral_yaw_deg)) <= 100.0:
-                    measured_yaw = cand_yaw
+                stereo_yaw = float(np.degrees(math.atan2(float(v_sh[2]), float(v_sh[0]))))
+                f_px = 0.5 * (float(self.calib.K1[0, 0]) + float(self.calib.K2[0, 0]))
+                z_m = max(0.4, 0.5 * (float(ls.xyz_rig[2]) + float(rs.xyz_rig[2])))
+                baseline_m = max(0.05, float(self.calib.baseline_m))
+                sigma_px = math.hypot(4.0, 0.5 * max(float(ls.sampson_px), float(rs.sampson_px)))
+                stereo_sigma = max(
+                    2.5,
+                    float(
+                        np.degrees(
+                            math.sqrt(2.0) * (z_m ** 2) * sigma_px
+                            / max(1e-3, f_px * baseline_m * max(0.25, span_m))
+                        )
+                    ),
+                )
+
+        # 3. Inverse-variance circular fusion of world and stereo estimates.
+        cand_yaw: float | None = None
+        cand_src = "none"
+        if world_yaw is not None and stereo_yaw is not None:
+            if abs(_wrap_deg_180(stereo_yaw - world_yaw)) <= 45.0:
+                w_w = 1.0 / (world_sigma ** 2)
+                w_s = 1.0 / (stereo_sigma ** 2)
+                cand_yaw = self._circular_weighted_mean_deg([(world_yaw, w_w), (stereo_yaw, w_s)])
+                cand_src = "fused" if (w_s / (w_w + w_s)) >= 0.15 else world_src
+            elif stereo_sigma < world_sigma:
+                cand_yaw, cand_src = stereo_yaw, "stereo"
+            else:
+                cand_yaw, cand_src = world_yaw, world_src
+        elif world_yaw is not None:
+            cand_yaw, cand_src = world_yaw, world_src
+        elif stereo_yaw is not None:
+            cand_yaw, cand_src = stereo_yaw, "stereo"
+
+        measured_yaw: float | None = None
+        if cand_yaw is not None:
+            # Once zeroed, ignore >105 deg backward-facing or 180-deg L/R flip measurements
+            # so the angle never crosses the +-180 deg branch cut or winds up by 360 deg.
+            if (
+                not self._torso_neutral_set
+                or abs(_wrap_deg_180(cand_yaw - self._torso_neutral_yaw_deg)) <= 105.0
+            ):
+                measured_yaw = cand_yaw
 
         if measured_yaw is not None:
             if self._torso_neutral_set:
@@ -837,9 +966,16 @@ class StereoPoseTracker:
                 filtered = unwrapped
             self._torso_yaw_unwrapped = filtered
             self._torso_yaw_ts = timestamp
-        elif self._torso_yaw_unwrapped is None or (timestamp - self._torso_yaw_ts) > 0.60:
+            self._torso_yaw_source = cand_src
+        elif self._torso_yaw_unwrapped is None or (timestamp - self._torso_yaw_ts) > 0.80:
+            self._torso_yaw_source = "none"
+            self._torso_shoulder_dir_rig = None
             return None
+        else:
+            self._torso_yaw_source = "hold"
 
+        rad = math.radians(self._torso_yaw_unwrapped)
+        self._torso_shoulder_dir_rig = np.array([math.cos(rad), 0.0, math.sin(rad)], dtype=np.float64)
         delta = self._torso_yaw_unwrapped - self._torso_neutral_yaw_deg
         return float(np.clip(90.0 + self._hip_sign * self._hip_gain * delta, 0.0, 180.0))
 
@@ -1160,6 +1296,8 @@ class StereoPoseTracker:
         frame_l: np.ndarray | None = None,
         frame_r: np.ndarray | None = None,
         check_board: bool = False,
+        world_left: np.ndarray | None = None,
+        world_right: np.ndarray | None = None,
     ) -> StereoFrame:
         left_xy, left_vis = _unpack_obs(left_obs)
         right_xy_id, right_vis_id = _unpack_obs(right_obs)
@@ -1221,7 +1359,16 @@ class StereoPoseTracker:
                 self._prev_source[idx] = j.source
 
         pts_rig = {idx: j.xyz_rig for idx, j in joints.items()}
-        torso_hip_deg = self._update_torso_twist(joints, timestamp, use_filter=use_filter)
+        torso_hip_deg = self._update_torso_twist(
+            joints,
+            timestamp,
+            use_filter=use_filter,
+            world_left=world_left,
+            world_right=world_right,
+            left_vis=left_vis,
+            right_vis=right_vis,
+            right_swapped=(hypothesis == "swap"),
+        )
         left_arm = compute_arm_kinematics(
             pts_rig,
             LEFT_SHOULDER,
@@ -1283,4 +1430,6 @@ class StereoPoseTracker:
             median_reproj_px=med_rep,
             median_sampson_px=med_samp,
             board_check=board_res,
+            torso_shoulder_dir_rig=self._torso_shoulder_dir_rig,
+            torso_yaw_source=self._torso_yaw_source,
         )

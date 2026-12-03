@@ -20,11 +20,14 @@ from stereo.hand_tracker import (
     RING_TIP,
     THUMB_TIP,
     HandObservation,
+    StabilizedHandROI,
     StereoHandTracker,
     compute_hand_open_deg,
     compute_hand_roi,
+    compute_stereo_wrist_roll_rel_deg,
     compute_wrist_roll_deg,
     extract_hand_in_roi,
+    fuse_forearm_dir_rig,
 )
 
 
@@ -276,6 +279,130 @@ class HandTrackerTests(unittest.TestCase):
         fake_far = _FakeHands([_HandList(0.02, 0.02)])
         obs_far = extract_hand_in_roi(fake_far, frame, roi, 1, pose_wrist_xy=(250.0, 250.0))
         self.assertIsNone(obs_far)
+
+    def test_narrow_baseline_far_stereo_knuckles_are_gated_by_cramer_rao(self):
+        # 21.4 cm baseline at 2.4 m with arm pointing sideways: Z-noise on 7 cm knuckles is ~80 deg,
+        # so stereo triangulation must be gated out and fall back to dual-cam world_pts.
+        calib = parallel_camera_calibration((1280, 720), (1280, 720), baseline_m=0.214)
+        rig = rig_frame_from_calibration(calib)
+        tracker = StereoHandTracker(calib, rig)
+
+        forearm = np.array([-1.0, 0.0, 0.0])  # sideways arm -> roll depends on Z depth
+        hand_origin_rig = np.array([-0.20, 0.05, 2.40])
+        pts_rig = _make_hand_world(curl=0.5, roll_deg=130.0, side_sign=-1.0, forearm_dir=forearm)
+        pts_cam1 = rig.to_cam1(pts_rig + hand_origin_rig[None, :])
+        px1 = project_points(calib, pts_cam1, 1)
+        px2 = project_points(calib, pts_cam1, 2)
+        # Add realistic 2.5 px disparity jitter to stereo pixels
+        px2_noisy = px2.copy()
+        px2_noisy[INDEX_MCP, 0] += 2.5
+        px2_noisy[PINKY_MCP, 0] -= 2.5
+
+        obs0 = HandObservation(camera_num=1, world_pts=pts_rig @ rig.R_cam1_to_rig, image_xy=px1, score=1.0)
+        obs1 = HandObservation(camera_num=2, world_pts=(pts_rig @ rig.R_cam1_to_rig) @ calib.R.T, image_xy=px2_noisy, score=1.0)
+
+        self.assertIsNone(
+            compute_stereo_wrist_roll_rel_deg(
+                calib, rig, obs0, obs1, forearm_dir_rig=forearm, side_sign=-1.0
+            )
+        )
+        m = tracker.update(obs0, obs1, forearm_dir_rig=forearm, arm="right", timestamp=1.0, use_filter=False)
+        self.assertEqual(m.source, "hands-2")
+        self.assertAlmostEqual(m.wrist_roll_deg, 130.0, delta=2.0)
+
+    def test_swing_twist_alignment_ignores_wrist_flexion_and_deviation(self):
+        eye = np.eye(3)
+        forearm = np.array([0.0, 0.0, -1.0])
+        # Build neutral thumb-up hand (roll=90 deg), then apply pure swing bends (flexion,
+        # extension, radial/ulnar deviation, and diagonal bends) around axes perpendicular to forearm.
+        base = _make_hand_world(curl=0.0, roll_deg=90.0, side_sign=-1.0, forearm_dir=forearm)
+        for axis_xy, deg in (
+            ((1.0, 0.0), 40.0),
+            ((1.0, 0.0), -40.0),
+            ((0.0, 1.0), 35.0),
+            ((0.0, 1.0), -35.0),
+            ((1.0, 1.0), 35.0),
+        ):
+            a = np.array([axis_xy[0], axis_xy[1], 0.0], dtype=np.float64)
+            a /= np.linalg.norm(a)
+            rad = math.radians(deg)
+            c, s = math.cos(rad), math.sin(rad)
+            K = np.array([[0.0, -a[2], a[1]], [a[2], 0.0, -a[0]], [-a[1], a[0], 0.0]])
+            R = np.eye(3) + s * K + (1.0 - c) * (K @ K)
+            bent = base @ R.T
+            got = compute_wrist_roll_deg(bent, eye, forearm_dir_rig=forearm, side_sign=-1.0)
+            self.assertIsNotNone(got)
+            self.assertAlmostEqual(got, 90.0, delta=1.0, msg=f"axis={axis_xy} deg={deg}")
+
+    def test_handedness_preference_flip_rejection_and_branch_cut_pinning(self):
+        calib = parallel_camera_calibration((1280, 720), (1280, 720), baseline_m=0.214)
+        rig = rig_frame_from_calibration(calib)
+        tracker = StereoHandTracker(calib, rig)
+        forearm = np.array([0.0, 0.0, -1.0])
+
+        # Establish steady roll near 15 deg (pronated, rel = -75 deg)
+        pts_15 = _make_hand_world(curl=0.0, roll_deg=15.0, side_sign=-1.0, forearm_dir=forearm)
+        pts_15_c1 = pts_15 @ rig.R_cam1_to_rig
+        pts_15_c2 = pts_15_c1 @ calib.R.T
+        obs0_good = HandObservation(
+            camera_num=1, world_pts=pts_15_c1, image_xy=np.zeros((21, 2)), score=1.0,
+            handedness_label="Left", handedness_match=True,
+        )
+        obs1_good = HandObservation(
+            camera_num=2, world_pts=pts_15_c2, image_xy=np.zeros((21, 2)), score=1.0,
+            handedness_label="Left", handedness_match=True,
+        )
+        m0 = tracker.update(obs0_good, obs1_good, forearm_dir_rig=forearm, arm="right", timestamp=1.0, use_filter=False)
+        self.assertAlmostEqual(m0.wrist_roll_deg, 15.0, delta=2.0)
+
+        # Cam1 flips handedness (180 deg inverted roll -> 165 deg): tracker must keep cam0 (~15 deg)
+        pts_flip = _make_hand_world(curl=0.0, roll_deg=165.0, side_sign=-1.0, forearm_dir=forearm)
+        obs1_flip = HandObservation(
+            camera_num=2, world_pts=(pts_flip @ rig.R_cam1_to_rig) @ calib.R.T,
+            image_xy=np.zeros((21, 2)), score=0.3, handedness_label="Right", handedness_match=False,
+        )
+        m1 = tracker.update(obs0_good, obs1_flip, forearm_dir_rig=forearm, arm="right", timestamp=1.05, use_filter=False)
+        self.assertAlmostEqual(m1.wrist_roll_deg, 15.0, delta=2.5)
+
+        # Past-pronation wrap across -180/+180 (rel = +170 deg) must stay pinned at 0 deg, not whip to 180!
+        pts_wrap = _make_hand_world(curl=0.0, roll_deg=260.0, side_sign=-1.0, forearm_dir=forearm)
+        obs0_wrap = HandObservation(
+            camera_num=1, world_pts=pts_wrap @ rig.R_cam1_to_rig, image_xy=np.zeros((21, 2)), score=1.0,
+            handedness_label="Left", handedness_match=True,
+        )
+        m2 = tracker.update(obs0_wrap, None, forearm_dir_rig=forearm, arm="right", timestamp=1.10, use_filter=True)
+        self.assertLess(m2.wrist_roll_deg, 25.0)
+
+    def test_stabilized_hand_roi_deadband_and_snap(self):
+        stab = StabilizedHandROI(deadband_frac=0.20, snap_frac=0.70)
+        obs_a = {14: (500.0, 400.0, 0.9), 16: (520.0, 300.0, 0.9)}
+        box1 = stab.update(obs_a, (720, 1280), 0.0, arm="right")
+        self.assertIsNotNone(box1)
+        # Small 8 px Pose jitter stays inside deadband -> identical crop box!
+        obs_jitter = {14: (505.0, 404.0, 0.9), 16: (526.0, 305.0, 0.9)}
+        box2 = stab.update(obs_jitter, (720, 1280), 0.04, arm="right")
+        self.assertEqual(box1, box2)
+        # Large 250 px arm swing snaps immediately
+        obs_far = {14: (750.0, 400.0, 0.9), 16: (770.0, 300.0, 0.9)}
+        box3 = stab.update(obs_far, (720, 1280), 0.08, arm="right")
+        self.assertGreater(box3[0], box1[0] + 150)
+
+    def test_fuse_forearm_dir_rig_falls_back_to_world_when_stereo_missing(self):
+        calib = parallel_camera_calibration((1280, 720), (1280, 720), baseline_m=0.214)
+        rig = rig_frame_from_calibration(calib)
+        w0 = np.full((33, 3), np.nan)
+        w0[14] = np.array([0.0, 0.0, 0.0])
+        w0[16] = np.array([0.0, 0.0, -0.25])  # pointing toward camera
+        obs0 = {14: (500.0, 300.0, 0.95), 16: (500.0, 300.0, 0.95)}
+        u = fuse_forearm_dir_rig(
+            calib, rig,
+            stereo_el_rig=None, stereo_wr_rig=None,
+            world_cam0=w0, world_cam1=None,
+            obs_cam0=obs0, obs_cam1={},
+            arm="right",
+        )
+        self.assertIsNotNone(u)
+        self.assertAlmostEqual(float(u[2]), -1.0, delta=0.05)
 
 
 if __name__ == "__main__":

@@ -22,7 +22,12 @@ from arm.uart import DEFAULT_BAUD, ArmUart, AsyncArmUart, UartSelectionError, re
 from stereo.cameras import DualCameras
 from stereo.config import StereoConfig
 from stereo.geometry import StereoCalibration, parallel_camera_calibration
-from stereo.hand_tracker import StereoHandTracker, compute_hand_roi, extract_hand_in_roi
+from stereo.hand_tracker import (
+    StabilizedHandROI,
+    StereoHandTracker,
+    extract_hand_in_roi,
+    fuse_forearm_dir_rig,
+)
 from stereo.recorder import NUM_POSE_LANDMARKS, SessionRecorder
 from stereo.tracker import (
     LEFT_ELBOW,
@@ -324,17 +329,21 @@ def main(argv: list[str] | None = None) -> int:
             )
             mp_hands = mp.solutions.hands
             hands_cam0 = mp_hands.Hands(
-                static_image_mode=True,
+                static_image_mode=False,
                 max_num_hands=2,
                 model_complexity=1,
                 min_detection_confidence=0.45,
+                min_tracking_confidence=0.40,
             )
             hands_cam1 = mp_hands.Hands(
-                static_image_mode=True,
+                static_image_mode=False,
                 max_num_hands=2,
                 model_complexity=1,
                 min_detection_confidence=0.45,
+                min_tracking_confidence=0.40,
             )
+            roi_stab0 = StabilizedHandROI()
+            roi_stab1 = StabilizedHandROI()
 
             cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
             cv2.resizeWindow(WINDOW_NAME, DASH_W, DASH_H)
@@ -371,6 +380,8 @@ def main(argv: list[str] | None = None) -> int:
                     "reproj_px",
                     "sampson_px",
                     "hypothesis",
+                    "hip_src",
+                    "hand_src",
                 ]
             )
 
@@ -399,19 +410,38 @@ def main(argv: list[str] | None = None) -> int:
                         obs1, xyv1, world1 = fut1.result()
 
                         t_rel = now - started
-                        stereo = tracker.process(obs0, obs1, t_rel, use_filter=state.use_filter)
+                        stereo = tracker.process(
+                            obs0,
+                            obs1,
+                            t_rel,
+                            use_filter=state.use_filter,
+                            world_left=world0,
+                            world_right=world1,
+                        )
 
-                        roi0 = compute_hand_roi(obs0, frame_l.shape[:2], arm=args.arm)
-                        roi1 = compute_hand_roi(obs1, frame_r.shape[:2], arm=args.arm)
+                        roi0 = roi_stab0.update(obs0, frame_l.shape[:2], t_rel, arm=args.arm)
+                        roi1 = roi_stab1.update(obs1, frame_r.shape[:2], t_rel, arm=args.arm)
                         wr_obs0 = obs0.get(arm_wr)
                         wr_obs1 = obs1.get(arm_wr)
                         wr_xy0 = (float(wr_obs0[0]), float(wr_obs0[1])) if wr_obs0 is not None else None
                         wr_xy1 = (float(wr_obs1[0]), float(wr_obs1[1])) if wr_obs1 is not None else None
                         hfut0 = pool.submit(
-                            extract_hand_in_roi, hands_cam0, frame_l, roi0, 1, pose_wrist_xy=wr_xy0
+                            extract_hand_in_roi,
+                            hands_cam0,
+                            frame_l,
+                            roi0,
+                            1,
+                            pose_wrist_xy=wr_xy0,
+                            expected_arm=args.arm,
                         )
                         hfut1 = pool.submit(
-                            extract_hand_in_roi, hands_cam1, frame_r, roi1, 2, pose_wrist_xy=wr_xy1
+                            extract_hand_in_roi,
+                            hands_cam1,
+                            frame_r,
+                            roi1,
+                            2,
+                            pose_wrist_xy=wr_xy1,
+                            expected_arm=args.arm,
                         )
                         hand0 = hfut0.result()
                         hand1 = hfut1.result()
@@ -419,17 +449,28 @@ def main(argv: list[str] | None = None) -> int:
                         sh = stereo.joints.get(arm_sh)
                         el = stereo.joints.get(arm_el)
                         wr = stereo.joints.get(arm_wr)
-                        forearm_dir = (
-                            (wr.xyz_rig - el.xyz_rig)
-                            if (el is not None and wr is not None)
-                            else None
+                        forearm_dir = fuse_forearm_dir_rig(
+                            calib,
+                            tracker.rig,
+                            stereo_el_rig=None if el is None else el.xyz_rig,
+                            stereo_wr_rig=None if wr is None else wr.xyz_rig,
+                            world_cam0=world0,
+                            world_cam1=world1,
+                            obs_cam0=obs0,
+                            obs_cam1=obs1,
+                            arm=args.arm,
+                            right_swapped=(stereo.hypothesis == "swap"),
                         )
                         l_sh = stereo.joints.get(LEFT_SHOULDER)
                         r_sh = stereo.joints.get(RIGHT_SHOULDER)
                         shoulder_line = (
-                            (l_sh.xyz_rig - r_sh.xyz_rig)
-                            if (l_sh is not None and r_sh is not None)
-                            else None
+                            stereo.torso_shoulder_dir_rig
+                            if stereo.torso_shoulder_dir_rig is not None
+                            else (
+                                (l_sh.xyz_rig - r_sh.xyz_rig)
+                                if (l_sh is not None and r_sh is not None)
+                                else None
+                            )
                         )
                         hand_metrics = hand_tracker.update(
                             hand0,
@@ -487,6 +528,8 @@ def main(argv: list[str] | None = None) -> int:
                                 _fmt(stereo.median_reproj_px, ".2f"),
                                 _fmt(stereo.median_sampson_px, ".2f"),
                                 stereo.hypothesis,
+                                stereo.torso_yaw_source,
+                                hand_metrics.source,
                             ]
                         )
                         log_file.flush()

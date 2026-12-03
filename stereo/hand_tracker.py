@@ -52,6 +52,8 @@ class HandObservation:
     world_pts: np.ndarray  # (21, 3) meters in camera-aligned frame (+X right, +Y down, +Z away)
     image_xy: np.ndarray   # (21, 2) full-frame pixel coordinates
     score: float
+    handedness_label: str | None = None
+    handedness_match: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -67,14 +69,14 @@ def _wrap_deg_180(angle_deg: float) -> float:
     return ((float(angle_deg) + 180.0) % 360.0) - 180.0
 
 
-def compute_hand_roi(
+def _compute_hand_roi_params(
     pose_obs: dict[int, tuple[float, float, float]],
     frame_shape: tuple[int, int],
     *,
     arm: str = "right",
     min_vis: float = 0.25,
-) -> tuple[int, int, int, int] | None:
-    """Compute a padded square pixel crop (x0, y0, x1, y1) around the active hand."""
+) -> tuple[float, float, float] | None:
+    """Return target (cx, cy, half_size) in pixels for the active hand ROI."""
     h, w = frame_shape
     el_idx, wr_idx, idx_idx, pnk_idx, thm_idx = _POSE_ARM_INDICES["left" if arm == "left" else "right"]
     wr = pose_obs.get(wr_idx)
@@ -84,7 +86,6 @@ def compute_hand_roi(
     if not (0.0 <= wx <= w and 0.0 <= wy <= h):
         return None
 
-    # Estimate palm center slightly past wrist using visible Pose hand hints or forearm direction.
     tip_pts = [
         (float(pose_obs[i][0]), float(pose_obs[i][1]))
         for i in (idx_idx, pnk_idx, thm_idx)
@@ -108,18 +109,110 @@ def compute_hand_roi(
     else:
         cx, cy = wx, wy
 
-    # Keep the crop tight enough that a ~40 px hand fills MediaPipe's input well
-    # while leaving comfortable padding around extended fingers.
-    half = int(round(max(95.0, 0.55 * forearm_px, 2.2 * palm_px)))
-    half = max(95, min(220, half))
+    half = max(105.0, 0.58 * forearm_px, 2.35 * palm_px)
+    half = float(np.clip(half, 105.0, 235.0))
+    return (cx, cy, half)
 
-    x0 = max(0, int(round(cx)) - half)
-    y0 = max(0, int(round(cy)) - half)
-    x1 = min(w, int(round(cx)) + half)
-    y1 = min(h, int(round(cy)) + half)
+
+def _roi_box_from_params(
+    cx: float, cy: float, half: float, frame_shape: tuple[int, int]
+) -> tuple[int, int, int, int] | None:
+    h, w = frame_shape
+    half_i = int(round(half))
+    x0 = max(0, int(round(cx)) - half_i)
+    y0 = max(0, int(round(cy)) - half_i)
+    x1 = min(w, int(round(cx)) + half_i)
+    y1 = min(h, int(round(cy)) + half_i)
     if (x1 - x0) < 48 or (y1 - y0) < 48:
         return None
     return (x0, y0, x1, y1)
+
+
+def compute_hand_roi(
+    pose_obs: dict[int, tuple[float, float, float]],
+    frame_shape: tuple[int, int],
+    *,
+    arm: str = "right",
+    min_vis: float = 0.25,
+) -> tuple[int, int, int, int] | None:
+    """Compute a padded square pixel crop (x0, y0, x1, y1) around the active hand."""
+    params = _compute_hand_roi_params(pose_obs, frame_shape, arm=arm, min_vis=min_vis)
+    if params is None:
+        return None
+    return _roi_box_from_params(*params, frame_shape)
+
+
+class StabilizedHandROI:
+    """Hysteresis-stabilized crop box so MediaPipe Hands temporal tracking stays locked."""
+
+    def __init__(
+        self,
+        *,
+        deadband_frac: float = 0.18,
+        snap_frac: float = 0.70,
+        alpha: float = 0.35,
+        hold_max_s: float = 0.45,
+    ) -> None:
+        self._deadband_frac = float(deadband_frac)
+        self._snap_frac = float(snap_frac)
+        self._alpha = float(alpha)
+        self._hold_max_s = float(hold_max_s)
+        self._cx: float | None = None
+        self._cy: float | None = None
+        self._half: float | None = None
+        self._box: tuple[int, int, int, int] | None = None
+        self._last_ts: float = -1e9
+
+    def reset(self) -> None:
+        self._cx = None
+        self._cy = None
+        self._half = None
+        self._box = None
+        self._last_ts = -1e9
+
+    def update(
+        self,
+        pose_obs: dict[int, tuple[float, float, float]],
+        frame_shape: tuple[int, int],
+        timestamp: float,
+        *,
+        arm: str = "right",
+        min_vis: float = 0.25,
+    ) -> tuple[int, int, int, int] | None:
+        params = _compute_hand_roi_params(pose_obs, frame_shape, arm=arm, min_vis=min_vis)
+        if params is None:
+            if self._box is not None and (timestamp - self._last_ts) <= self._hold_max_s:
+                return self._box
+            self.reset()
+            return None
+
+        cx_t, cy_t, half_t = params
+        if self._cx is None or (timestamp - self._last_ts) > self._hold_max_s:
+            self._cx, self._cy, self._half = cx_t, cy_t, half_t
+            self._box = _roi_box_from_params(self._cx, self._cy, self._half, frame_shape)
+        else:
+            assert self._cy is not None and self._half is not None
+            shift = math.hypot(cx_t - self._cx, cy_t - self._cy)
+            size_diff = abs(half_t - self._half)
+            if shift > self._snap_frac * self._half:
+                self._cx, self._cy, self._half = cx_t, cy_t, half_t
+                self._box = _roi_box_from_params(self._cx, self._cy, self._half, frame_shape)
+            elif shift > self._deadband_frac * self._half or size_diff > 0.15 * self._half:
+                a = self._alpha
+                self._cx = (1.0 - a) * self._cx + a * cx_t
+                self._cy = (1.0 - a) * self._cy + a * cy_t
+                self._half = (1.0 - a) * self._half + a * half_t
+                self._box = _roi_box_from_params(self._cx, self._cy, self._half, frame_shape)
+        self._last_ts = timestamp
+        return self._box
+
+
+def _expected_mp_handedness(arm: str, *, mirrored: bool = False) -> str:
+    # MediaPipe Hands assumes a mirrored (selfie) image, so on raw unflipped camera frames
+    # an anatomical right hand is classified as "Left" and an anatomical left hand as "Right".
+    if mirrored:
+        return "Left" if arm == "left" else "Right"
+    return "Right" if arm == "left" else "Left"
 
 
 def extract_hand_in_roi(
@@ -130,6 +223,8 @@ def extract_hand_in_roi(
     *,
     pose_wrist_xy: tuple[float, float] | None = None,
     max_wrist_dist_px: float | None = None,
+    expected_arm: str | None = None,
+    mirrored: bool = False,
 ) -> HandObservation | None:
     """Run MediaPipe Hands on a cropped ROI and map landmarks back to full-frame pixels."""
     if roi is None:
@@ -152,9 +247,14 @@ def extract_hand_in_roi(
         if max_wrist_dist_px is not None
         else max(75.0, 0.45 * max(cw, ch))
     )
+    expected_label = (
+        _expected_mp_handedness(expected_arm, mirrored=mirrored)
+        if expected_arm is not None
+        else None
+    )
 
     best_obs: HandObservation | None = None
-    best_dist = float("inf")
+    best_rank = float("inf")
     n_hands = min(len(res.multi_hand_landmarks), len(res.multi_hand_world_landmarks))
     for k in range(n_hands):
         img_lms = res.multi_hand_landmarks[k].landmark
@@ -177,21 +277,38 @@ def extract_hand_in_roi(
             dtype=np.float64,
         )
         conf = 1.0
+        label: str | None = None
         if res.multi_handedness and k < len(res.multi_handedness):
             try:
-                conf = float(res.multi_handedness[k].classification[0].score)
+                cls = res.multi_handedness[k].classification[0]
+                conf = float(cls.score)
+                raw_label = getattr(cls, "label", None)
+                if isinstance(raw_label, str) and raw_label:
+                    label = raw_label
             except Exception:
                 conf = 1.0
+                label = None
+
+        handedness_match: bool | None = None
+        if expected_label is not None and label is not None:
+            handedness_match = label.lower() == expected_label.lower()
 
         palm_span_px = float(np.linalg.norm(image_xy[MIDDLE_MCP] - image_xy[HAND_WRIST]))
         score = max(0.05, conf * min(2.0, palm_span_px / 60.0))
-        if wrist_dist < best_dist:
-            best_dist = wrist_dist
+        if handedness_match is False:
+            score *= 0.30
+
+        # Strongly prefer a hand matching expected handedness when two hands appear in the ROI.
+        rank = wrist_dist + (120.0 if handedness_match is False else 0.0)
+        if rank < best_rank:
+            best_rank = rank
             best_obs = HandObservation(
                 camera_num=camera_num,
                 world_pts=world_pts,
                 image_xy=image_xy,
                 score=score,
+                handedness_label=label,
+                handedness_match=handedness_match,
             )
 
     return best_obs
@@ -237,15 +354,7 @@ def _forearm_roll_basis(
     side_sign: float,
     shoulder_line_rig: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray] | None:
-    """Build a gimbal-lock-free (u_inward, u_plane_up) basis perpendicular to u_forearm.
-
-    In rig coordinates (+X person's left, +Y down, +Z away from cameras):
-    - When the forearm is near vertical (hanging down or flexed up toward face),
-      the horizontal shoulder line (`LEFT_SHOULDER - RIGHT_SHOULDER`) defines the
-      inward axis with zero vertical gimbal lock and zero sign flip across vertical.
-    - When the forearm is horizontal (including sideways T-pose reaches), world_up
-      smoothly defines the inward axis so palm-down = 0 deg everywhere.
-    """
+    """Build a gimbal-lock-free, continuous (u_inward, u_plane_up) basis perpendicular to u_forearm."""
     world_up = np.array([0.0, -1.0, 0.0], dtype=np.float64)
 
     u_sh_left = np.array([1.0, 0.0, 0.0], dtype=np.float64)
@@ -261,12 +370,10 @@ def _forearm_roll_basis(
     if tf_n > 1e-6:
         u_torso_fwd /= tf_n
 
-    # Candidate 1: torso shoulder line projected perpendicular to forearm (best for sagittal/vertical).
     t_proj = u_sh_inward - float(np.dot(u_sh_inward, u_forearm)) * u_forearm
     t_norm = float(np.linalg.norm(t_proj))
     u_in_torso = (t_proj / t_norm) if t_norm > 0.10 else None
 
-    # Candidate 2: world_up crossed with forearm (best for horizontal/sideways reaches).
     w_raw = -side_sign * np.cross(world_up, u_forearm)
     w_norm = float(np.linalg.norm(w_raw))
     u_in_world = (w_raw / w_norm) if w_norm > 0.10 else None
@@ -282,22 +389,19 @@ def _forearm_roll_basis(
         w_horiz = float(np.clip((0.75 - abs(float(u_forearm[1]))) / 0.35, 0.0, 1.0))
         fwd_dot = float(np.dot(u_forearm, u_torso_fwd))
         w_fwd = float(np.clip((fwd_dot + 0.15) / 0.35, 0.0, 1.0))
-        same_hemi = float(np.dot(u_in_world, u_in_torso)) >= 0.0
-        if t_norm < 0.35:
-            # Arm pointing sideways along shoulder line -> rely on world_up basis.
+        # Smooth ramps avoid any step discontinuity when reaching sideways or behind the torso.
+        w_side = float(np.clip((0.45 - t_norm) / 0.25, 0.0, 1.0))
+        hemi_dot = float(np.dot(u_in_world, u_in_torso))
+        w_hemi = float(np.clip((hemi_dot + 0.10) / 0.30, 0.0, 1.0))
+
+        if t_norm < 0.20:
             w_world = 1.0
-        elif not same_hemi:
-            # Forearm behind torso plane -> keep torso inward axis to prevent 180 deg flip.
-            w_world = 0.0
         else:
-            w_world = w_horiz * w_fwd
+            w_world = max(w_side, w_horiz * w_fwd) * w_hemi
 
         blended = w_world * u_in_world + (1.0 - w_world) * u_in_torso
         bn = float(np.linalg.norm(blended))
-        if bn < 1e-6:
-            u_inward = u_in_torso
-        else:
-            u_inward = blended / bn
+        u_inward = u_in_torso if bn < 1e-6 else (blended / bn)
 
     u_plane_up = -side_sign * np.cross(u_forearm, u_inward)
     un = float(np.linalg.norm(u_plane_up))
@@ -305,6 +409,45 @@ def _forearm_roll_basis(
         return None
     u_plane_up /= un
     return u_inward, u_plane_up
+
+
+def _align_palm_knuckle_to_forearm(
+    v_knuckle_rig: np.ndarray,
+    v_palm_rig: np.ndarray | None,
+    u_forearm: np.ndarray,
+) -> np.ndarray:
+    """Apply minimum-angle swing alignment from palm axis onto forearm axis.
+
+    Removes wrist flexion/extension and radial/ulnar deviation before measuring axial
+    pronation/supination roll; reduces identically to orthogonal projection when the
+    wrist is straight.
+    """
+    if v_palm_rig is None:
+        return v_knuckle_rig
+    pn = float(np.linalg.norm(v_palm_rig))
+    if pn < 0.02:
+        return v_knuckle_rig
+    e_palm = v_palm_rig / pn
+    c = float(np.dot(e_palm, u_forearm))
+    if c < 0.30:
+        return v_knuckle_rig
+
+    k_palm = v_knuckle_rig - float(np.dot(v_knuckle_rig, e_palm)) * e_palm
+    kn = float(np.linalg.norm(k_palm))
+    if kn < 0.01:
+        return v_knuckle_rig
+    e_k = k_palm / kn
+
+    if c >= 0.9999:
+        return e_k * kn
+
+    axis = np.cross(e_palm, u_forearm)
+    s = float(np.linalg.norm(axis))
+    if s < 1e-6:
+        return e_k * kn
+    a = axis / s
+    k_rot = e_k * c + np.cross(a, e_k) * s + a * float(np.dot(a, e_k)) * (1.0 - c)
+    return k_rot * kn
 
 
 def _knuckle_vector_to_roll_rel_deg(
@@ -375,10 +518,11 @@ def compute_wrist_roll_rel_deg(
     if float(np.linalg.norm(v_knuckle)) < 0.015:
         return None
 
+    v_palm = 0.5 * (pts_rig[MIDDLE_MCP] + pts_rig[RING_MCP]) - pts_rig[HAND_WRIST]
     if forearm_dir_rig is not None and float(np.linalg.norm(forearm_dir_rig)) >= 0.05:
         u_forearm = forearm_dir_rig / float(np.linalg.norm(forearm_dir_rig))
+        v_knuckle = _align_palm_knuckle_to_forearm(v_knuckle, v_palm, u_forearm)
     else:
-        v_palm = pts_rig[MIDDLE_MCP] - pts_rig[HAND_WRIST]
         vn = float(np.linalg.norm(v_palm))
         if vn < 0.02:
             return None
@@ -402,8 +546,8 @@ def compute_wrist_roll_deg(
 ) -> float | None:
     """Compute wrist pronation/supination roll around the forearm axis in [0, 180] deg.
 
-    Uses the rigid knuckle line (pinky MCP -> index MCP) so opening or closing the
-    fingers does not couple into wrist roll.
+    Uses the rigid knuckle line (pinky MCP -> index MCP) with swing-twist alignment so
+    neither finger curl nor wrist flexion/deviation couples into wrist roll.
 
     Convention (symmetric for both arms):
     - 0 deg: palm facing down / pronated
@@ -422,7 +566,7 @@ def compute_wrist_roll_deg(
     return float(np.clip(90.0 + rel, 0.0, 180.0))
 
 
-def compute_stereo_wrist_roll_rel_deg(
+def _compute_stereo_wrist_roll_with_sigma(
     calib: StereoCalibration,
     rig: RigFrame,
     obs_cam0: HandObservation,
@@ -432,8 +576,15 @@ def compute_stereo_wrist_roll_rel_deg(
     side_sign: float,
     shoulder_line_rig: np.ndarray | None = None,
     max_sampson_px: float = 15.0,
-) -> float | None:
-    """Triangulate the rigid MCP knuckles in true stereo 3D to avoid monocular Z flips."""
+    max_roll_sigma_deg: float = 16.0,
+) -> tuple[float, float] | None:
+    """Triangulate rigid MCP knuckles and return (roll_rel_deg, sigma_deg) if well-conditioned.
+
+    Uses exact 3D anisotropic Cramér-Rao error propagation: when the forearm points toward
+    the cameras, roll lies in the XY image plane (tiny ~3-6 deg error even on a 21 cm
+    baseline). When the forearm hangs down or sideways, roll depends on Z-depth error
+    (~50-85 deg on a 21 cm baseline at >2 m) and is automatically gated out.
+    """
     pts1 = np.asarray([obs_cam0.image_xy[i] for i in _PALM_STEREO_INDICES], dtype=np.float64)
     pts2 = np.asarray([obs_cam1.image_xy[i] for i in _PALM_STEREO_INDICES], dtype=np.float64)
     if float(np.linalg.norm(pts1[1] - pts1[4])) < 5.0 or float(np.linalg.norm(pts2[1] - pts2[4])) < 5.0:
@@ -473,12 +624,129 @@ def compute_stereo_wrist_roll_rel_deg(
     else:
         return None
 
-    return _knuckle_vector_to_roll_rel_deg(
+    k_perp = v_knuckle - float(np.dot(v_knuckle, u_forearm)) * u_forearm
+    kn = float(np.linalg.norm(k_perp))
+    if kn < 0.015:
+        return None
+    k_hat = k_perp / kn
+
+    # Exact linearized Cramér-Rao roll uncertainty projected onto tangent t_hat = u_forearm x k_hat.
+    t_hat = np.cross(u_forearm, k_hat)
+    tn = float(np.linalg.norm(t_hat))
+    if tn < 1e-6:
+        return None
+    t_z = float(t_hat[2] / tn)
+
+    f_px = 0.5 * (float(calib.K1[0, 0]) + float(calib.K2[0, 0]))
+    z_m = max(0.30, 0.5 * (float(pts_rig[1, 2]) + float(pts_rig[4, 2])))
+    baseline_m = max(0.05, float(calib.baseline_m))
+    sampson_max = max(float(tri.sampson_px[1]), float(tri.sampson_px[4]))
+    sigma_px = math.hypot(2.5, 0.5 * sampson_max)
+    sigma_xy = (z_m / max(1.0, f_px)) * sigma_px
+    sigma_z = ((z_m ** 2) / max(1e-3, f_px * baseline_m)) * sigma_px
+    sigma_tangent = math.sqrt(2.0) * math.sqrt(
+        (sigma_xy ** 2) * max(0.0, 1.0 - t_z * t_z) + (sigma_z ** 2) * (t_z * t_z)
+    )
+    sigma_roll_deg = max(2.0, float(np.degrees(sigma_tangent / max(0.02, kn))))
+    if sigma_roll_deg > max_roll_sigma_deg:
+        return None
+
+    rel = _knuckle_vector_to_roll_rel_deg(
         v_knuckle,
         u_forearm,
         side_sign=side_sign,
         shoulder_line_rig=shoulder_line_rig,
     )
+    if rel is None:
+        return None
+    return rel, sigma_roll_deg
+
+
+def compute_stereo_wrist_roll_rel_deg(
+    calib: StereoCalibration,
+    rig: RigFrame,
+    obs_cam0: HandObservation,
+    obs_cam1: HandObservation,
+    *,
+    forearm_dir_rig: np.ndarray | None,
+    side_sign: float,
+    shoulder_line_rig: np.ndarray | None = None,
+    max_sampson_px: float = 15.0,
+    max_roll_sigma_deg: float = 16.0,
+) -> float | None:
+    """Triangulate the rigid MCP knuckles in true stereo 3D when geometrically well-conditioned."""
+    res = _compute_stereo_wrist_roll_with_sigma(
+        calib,
+        rig,
+        obs_cam0,
+        obs_cam1,
+        forearm_dir_rig=forearm_dir_rig,
+        side_sign=side_sign,
+        shoulder_line_rig=shoulder_line_rig,
+        max_sampson_px=max_sampson_px,
+        max_roll_sigma_deg=max_roll_sigma_deg,
+    )
+    return None if res is None else res[0]
+
+
+def fuse_forearm_dir_rig(
+    calib: StereoCalibration,
+    rig: RigFrame,
+    *,
+    stereo_el_rig: np.ndarray | None,
+    stereo_wr_rig: np.ndarray | None,
+    world_cam0: np.ndarray | None,
+    world_cam1: np.ndarray | None,
+    obs_cam0: dict[int, tuple[float, float, float]],
+    obs_cam1: dict[int, tuple[float, float, float]],
+    arm: str = "right",
+    right_swapped: bool = False,
+) -> np.ndarray | None:
+    """Inverse-variance fuse stereo and dual-camera Pose world forearm directions in rig frame."""
+    el_idx, wr_idx = (13, 15) if arm == "left" else (14, 16)
+    opp_el, opp_wr = (14, 16) if arm == "left" else (13, 15)
+    R1 = np.asarray(rig.R_cam1_to_rig, dtype=np.float64)
+    R2 = R1 @ np.asarray(calib.R, dtype=np.float64).T
+
+    candidates: list[tuple[np.ndarray, float]] = []
+
+    # Dual-camera Pose world forearm vectors (immune to narrow-baseline Z blowup).
+    for w_arr, obs, Rc, sw in ((world_cam0, obs_cam0, R1, False), (world_cam1, obs_cam1, R2, right_swapped)):
+        if w_arr is None or w_arr.shape[0] <= max(el_idx, wr_idx, opp_el, opp_wr):
+            continue
+        e_i, w_i = (opp_el, opp_wr) if sw else (el_idx, wr_idx)
+        if not (np.all(np.isfinite(w_arr[e_i])) and np.all(np.isfinite(w_arr[w_i]))):
+            continue
+        oe, ow = obs.get(el_idx), obs.get(wr_idx)
+        vis_min = min(float(oe[2]), float(ow[2])) if (oe is not None and ow is not None) else 0.0
+        if vis_min < 0.35:
+            continue
+        v = Rc @ (w_arr[w_i] - w_arr[e_i])
+        vn = float(np.linalg.norm(v))
+        if vn >= 0.05:
+            candidates.append((v / vn, vis_min / (10.0 ** 2)))
+
+    # Stereo forearm vector weighted by its Cramér-Rao depth angular uncertainty.
+    if stereo_el_rig is not None and stereo_wr_rig is not None:
+        v_s = np.asarray(stereo_wr_rig, dtype=np.float64) - np.asarray(stereo_el_rig, dtype=np.float64)
+        sn = float(np.linalg.norm(v_s))
+        if 0.12 <= sn <= 0.45:
+            f_px = 0.5 * (float(calib.K1[0, 0]) + float(calib.K2[0, 0]))
+            z_m = max(0.35, 0.5 * (float(stereo_el_rig[2]) + float(stereo_wr_rig[2])))
+            B = max(0.05, float(calib.baseline_m))
+            sigma_deg = max(
+                3.0,
+                float(np.degrees(math.sqrt(2.0) * (z_m ** 2) * 4.0 / max(1e-3, f_px * B * sn))),
+            )
+            candidates.append((v_s / sn, 1.0 / (sigma_deg ** 2)))
+
+    if not candidates:
+        return None
+    v_sum = sum(u * w for u, w in candidates)
+    vn = float(np.linalg.norm(v_sum))
+    if vn < 1e-6:
+        return None
+    return v_sum / vn
 
 
 def _circular_weighted_mean_deg(samples: list[tuple[float, float]]) -> float | None:
@@ -492,14 +760,14 @@ def _circular_weighted_mean_deg(samples: list[tuple[float, float]]) -> float | N
 
 
 class StereoHandTracker:
-    """Fuses stereo/monocular MediaPipe Hands detections with smooth filtering."""
+    """Fuses stereo/monocular MediaPipe Hands detections with smooth, flip-safe filtering."""
 
     def __init__(
         self,
         calib: StereoCalibration,
         rig: RigFrame,
         *,
-        hold_max_s: float = 0.35,
+        hold_max_s: float = 0.50,
         wrist_sign: float = 1.0,
     ) -> None:
         self.calib = calib
@@ -509,13 +777,59 @@ class StereoHandTracker:
         self.hold_max_s = float(hold_max_s)
         self._wrist_sign = float(wrist_sign)
 
-        self._roll_filter = OneEuro1D(min_cutoff=1.6, beta=0.04, d_cutoff=1.2, max_jump=140.0, max_gap_s=0.5)
+        self._roll_filter = OneEuro1D(min_cutoff=1.4, beta=0.03, d_cutoff=1.0, max_jump=120.0, max_gap_s=0.6)
         self._open_filter = OneEuro1D(min_cutoff=2.2, beta=0.08, d_cutoff=1.2)
         self._last_rel_roll: float | None = None
         self._roll_spike_streak: int = 0
         self._last_roll: float | None = None
         self._last_open: float | None = None
         self._last_ts: float = -1e9
+        self._last_forearm_dir: np.ndarray | None = None
+        self._last_forearm_ts: float = -1e9
+        self._last_shoulder_line: np.ndarray | None = None
+        self._last_shoulder_ts: float = -1e9
+
+    def _stabilize_axis(
+        self,
+        raw_vec: np.ndarray | None,
+        prev_vec: np.ndarray | None,
+        prev_ts: float,
+        timestamp: float,
+        *,
+        min_norm: float,
+        hold_s: float,
+        alpha: float,
+        use_filter: bool,
+    ) -> tuple[np.ndarray | None, float]:
+        if raw_vec is not None:
+            v = np.asarray(raw_vec, dtype=np.float64)
+            n = float(np.linalg.norm(v))
+            if n >= min_norm:
+                u = v / n
+                if (
+                    use_filter
+                    and prev_vec is not None
+                    and (timestamp - prev_ts) <= hold_s
+                    and float(np.dot(prev_vec, u)) > 0.2
+                ):
+                    blended = (1.0 - alpha) * prev_vec + alpha * u
+                    bn = float(np.linalg.norm(blended))
+                    if bn > 1e-6:
+                        u = blended / bn
+                return u, timestamp
+        if prev_vec is not None and (timestamp - prev_ts) <= hold_s:
+            return prev_vec, prev_ts
+        return None, prev_ts
+
+    def _bound_anatomical_roll(self, raw_rel: float) -> float:
+        """Keep relative roll inside [-115, +115] deg without whipping across the +-180 deg cut."""
+        wrapped = _wrap_deg_180(raw_rel)
+        if abs(wrapped) <= 115.0:
+            return wrapped
+        if self._last_rel_roll is not None:
+            # Pin to whichever anatomical end-stop (-115 or +115) is closer to current state.
+            return 115.0 if self._last_rel_roll >= 0.0 else -115.0
+        return math.copysign(115.0, wrapped)
 
     def update(
         self,
@@ -529,6 +843,31 @@ class StereoHandTracker:
         use_filter: bool = True,
     ) -> HandMetrics:
         side_sign = 1.0 if arm == "left" else -1.0
+
+        u_forearm, self._last_forearm_ts = self._stabilize_axis(
+            forearm_dir_rig,
+            self._last_forearm_dir,
+            self._last_forearm_ts,
+            timestamp,
+            min_norm=0.05,
+            hold_s=0.60,
+            alpha=0.40,
+            use_filter=use_filter,
+        )
+        self._last_forearm_dir = u_forearm
+
+        u_shoulder, self._last_shoulder_ts = self._stabilize_axis(
+            shoulder_line_rig,
+            self._last_shoulder_line,
+            self._last_shoulder_ts,
+            timestamp,
+            min_norm=0.12,
+            hold_s=1.00,
+            alpha=0.30,
+            use_filter=use_filter,
+        )
+        self._last_shoulder_line = u_shoulder
+
         opens: list[tuple[float, float]] = []
         for obs in (obs_cam0, obs_cam1):
             if obs is not None:
@@ -536,39 +875,93 @@ class StereoHandTracker:
 
         n_views = (1 if obs_cam0 is not None else 0) + (1 if obs_cam1 is not None else 0)
         if n_views > 0:
-            raw_rel: float | None = None
             source = "hands-2" if n_views == 2 else "hands-1"
+            has_recent_roll = (
+                self._last_rel_roll is not None and (timestamp - self._last_ts) <= 0.60
+            )
 
-            # Prefer true stereo 3D triangulation of the rigid knuckles when both cameras see the hand.
+            # 1. Per-camera MediaPipe Hands 3D world roll with cross-view & handedness check.
+            world_entries: list[tuple[float, HandObservation]] = []
+            for obs, R_c2r in ((obs_cam0, self.R_cam1_to_rig), (obs_cam1, self.R_cam2_to_rig)):
+                if obs is None:
+                    continue
+                r_rel = compute_wrist_roll_rel_deg(
+                    obs.world_pts,
+                    R_c2r,
+                    forearm_dir_rig=u_forearm,
+                    side_sign=side_sign,
+                    shoulder_line_rig=u_shoulder,
+                )
+                if r_rel is not None:
+                    world_entries.append((r_rel, obs))
+
+            world_rel: float | None = None
+            world_sigma = 12.0
+            if len(world_entries) == 2:
+                (r0, o0), (r1, o1) = world_entries
+                diff01 = abs(_wrap_deg_180(r0 - r1))
+                if diff01 <= 45.0:
+                    world_rel = _circular_weighted_mean_deg([(r0, o0.score), (r1, o1.score)])
+                    world_sigma = 7.5 + 0.15 * diff01
+                else:
+                    # Views disagree (e.g. one camera flipped handedness/palm): pick cleaner view.
+                    if o0.handedness_match is True and o1.handedness_match is False:
+                        world_rel, world_sigma = r0, 10.0
+                    elif o1.handedness_match is True and o0.handedness_match is False:
+                        world_rel, world_sigma = r1, 10.0
+                    elif has_recent_roll and self._last_rel_roll is not None:
+                        d0 = abs(_wrap_deg_180(r0 - self._last_rel_roll))
+                        d1 = abs(_wrap_deg_180(r1 - self._last_rel_roll))
+                        world_rel = r0 if d0 <= d1 else r1
+                        world_sigma = 11.0
+                    else:
+                        world_rel = r0 if o0.score >= o1.score else r1
+                        world_sigma = 12.0
+            elif len(world_entries) == 1:
+                r0, o0 = world_entries[0]
+                if (
+                    o0.handedness_match is False
+                    and has_recent_roll
+                    and self._last_rel_roll is not None
+                    and abs(_wrap_deg_180(r0 - self._last_rel_roll)) > 85.0
+                ):
+                    # Reject single-view opposite-handedness 180-deg flip.
+                    world_rel = None
+                else:
+                    world_rel = r0
+                    world_sigma = 11.0 if o0.handedness_match is not False else 18.0
+
+            # 2. Geometrically gated stereo triangulation (only trusted when Cramér-Rao sigma <= 16 deg).
+            stereo_res: tuple[float, float] | None = None
             if obs_cam0 is not None and obs_cam1 is not None:
-                stereo_rel = compute_stereo_wrist_roll_rel_deg(
+                stereo_res = _compute_stereo_wrist_roll_with_sigma(
                     self.calib,
                     self.rig,
                     obs_cam0,
                     obs_cam1,
-                    forearm_dir_rig=forearm_dir_rig,
+                    forearm_dir_rig=u_forearm,
                     side_sign=side_sign,
-                    shoulder_line_rig=shoulder_line_rig,
+                    shoulder_line_rig=u_shoulder,
                 )
-                if stereo_rel is not None:
+
+            raw_rel: float | None = None
+            if stereo_res is not None:
+                stereo_rel, stereo_sigma = stereo_res
+                if world_rel is None or stereo_sigma <= 5.5:
                     raw_rel = stereo_rel
                     source = "hands-stereo"
-
-            if raw_rel is None:
-                rels: list[tuple[float, float]] = []
-                for obs, R_c2r in ((obs_cam0, self.R_cam1_to_rig), (obs_cam1, self.R_cam2_to_rig)):
-                    if obs is None:
-                        continue
-                    r_rel = compute_wrist_roll_rel_deg(
-                        obs.world_pts,
-                        R_c2r,
-                        forearm_dir_rig=forearm_dir_rig,
-                        side_sign=side_sign,
-                        shoulder_line_rig=shoulder_line_rig,
-                    )
-                    if r_rel is not None:
-                        rels.append((r_rel, obs.score))
-                raw_rel = _circular_weighted_mean_deg(rels)
+                elif abs(_wrap_deg_180(stereo_rel - world_rel)) <= 45.0:
+                    w_s = 1.0 / (stereo_sigma ** 2)
+                    w_w = 1.0 / (world_sigma ** 2)
+                    raw_rel = _circular_weighted_mean_deg([(stereo_rel, w_s), (world_rel, w_w)])
+                    source = "hands-stereo"
+                elif stereo_sigma < world_sigma:
+                    raw_rel = stereo_rel
+                    source = "hands-stereo"
+                else:
+                    raw_rel = world_rel
+            else:
+                raw_rel = world_rel
 
             raw_open = (
                 sum(v * w for v, w in opens) / sum(w for _, w in opens)
@@ -576,18 +969,24 @@ class StereoHandTracker:
                 else None
             )
 
-            # Reject brief 1-2 frame >70 deg occlusion/flip spikes on roll before filtering.
-            gated_rel = raw_rel
-            if raw_rel is not None and self._last_rel_roll is not None:
-                dt = timestamp - self._last_ts
-                step = _wrap_deg_180(raw_rel - self._last_rel_roll)
-                if dt < 0.30 and abs(step) > 70.0 and self._roll_spike_streak < 2:
-                    self._roll_spike_streak += 1
-                    gated_rel = self._last_rel_roll
+            # Reject brief occlusion / 180-deg flip spikes and clamp to anatomical bounds
+            # before filtering so OneEuro1D never whips across the +-180 deg branch cut.
+            gated_rel: float | None = None
+            if raw_rel is not None:
+                bounded_rel = self._bound_anatomical_roll(raw_rel)
+                if self._last_rel_roll is not None:
+                    dt = timestamp - self._last_ts
+                    step = bounded_rel - self._last_rel_roll
+                    max_streak = 5 if abs(step) > 110.0 else 3
+                    if dt < 0.35 and abs(step) > 65.0 and self._roll_spike_streak < max_streak:
+                        self._roll_spike_streak += 1
+                        gated_rel = self._last_rel_roll
+                    else:
+                        self._roll_spike_streak = 0
+                        gated_rel = bounded_rel
                 else:
                     self._roll_spike_streak = 0
-            elif raw_rel is not None:
-                self._roll_spike_streak = 0
+                    gated_rel = bounded_rel
 
             if use_filter:
                 if gated_rel is not None:

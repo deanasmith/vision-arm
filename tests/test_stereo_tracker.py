@@ -382,6 +382,51 @@ class StereoTrackerTests(unittest.TestCase):
         )
         self.assertAlmostEqual(frame_s.right_arm.to_uart_angles()[Joint.ELBOW], 0.0, delta=2.0)
 
+    def test_dual_view_world_torso_yaw_tracks_through_narrow_baseline_and_rejects_disagreement(self):
+        narrow_calib = parallel_camera_calibration((1280, 720), (1280, 720), baseline_m=0.214)
+        narrow_rig = rig_frame_from_calibration(narrow_calib)
+        tracker = StereoPoseTracker(narrow_calib)
+        R1_inv = narrow_rig.R_cam1_to_rig.T
+        R2_inv = (narrow_rig.R_cam1_to_rig @ narrow_calib.R.T).T
+
+        def make_world(yaw_deg: float, R_rig_to_cam: np.ndarray) -> np.ndarray:
+            w = np.full((33, 3), np.nan, dtype=np.float64)
+            rad = np.radians(yaw_deg)
+            v_rig = np.array([0.18 * np.cos(rad), 0.0, 0.18 * np.sin(rad)])
+            w[LEFT_SHOULDER] = R_rig_to_cam @ v_rig
+            w[RIGHT_SHOULDER] = R_rig_to_cam @ (-v_rig)
+            return w
+
+        obs_vis = {
+            LEFT_SHOULDER: (600.0, 300.0, 0.95),
+            RIGHT_SHOULDER: (700.0, 300.0, 0.95),
+        }
+
+        # Clean dual-view world yaw tracks 1:1 even with no valid stereo shoulders (e.g. occluded/noisy depth)
+        f0 = tracker.process(
+            obs_vis, obs_vis, timestamp=0.0, use_filter=False,
+            world_left=make_world(0.0, R1_inv), world_right=make_world(0.0, R2_inv),
+        )
+        self.assertEqual(f0.torso_yaw_source, "world-2")
+        self.assertAlmostEqual(f0.right_arm.hip_yaw_deg, 90.0, delta=1.5)
+        self.assertIsNotNone(f0.torso_shoulder_dir_rig)
+        self.assertAlmostEqual(float(f0.torso_shoulder_dir_rig[0]), 1.0, delta=0.05)
+
+        for k, yaw in enumerate((15.0, 30.0, 45.0), start=1):
+            fk = tracker.process(
+                obs_vis, obs_vis, timestamp=0.05 * k, use_filter=False,
+                world_left=make_world(yaw, R1_inv), world_right=make_world(yaw, R2_inv),
+            )
+        self.assertAlmostEqual(fk.right_arm.hip_yaw_deg, 135.0, delta=1.5)
+
+        # Wildly disagreeing views (cam0=+45, cam1=-140) with low visibility on both -> holds safely
+        f_bad = tracker.process(
+            obs_vis, obs_vis, timestamp=0.20, use_filter=False,
+            world_left=make_world(-140.0, R1_inv), world_right=make_world(120.0, R2_inv),
+        )
+        self.assertEqual(f_bad.torso_yaw_source, "hold")
+        self.assertAlmostEqual(f_bad.right_arm.hip_yaw_deg, 135.0, delta=1.5)
+
 
 if __name__ == "__main__":
     unittest.main()
