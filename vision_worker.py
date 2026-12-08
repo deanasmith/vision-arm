@@ -22,6 +22,7 @@ from stereo.config import StereoConfig
 from stereo.geometry import StereoCalibration
 from stereo.overlay import draw_pose_overlay
 from stereo.pipeline import StereoPipeline
+from stereo.viewer3d import DashboardState, OrbitCamera, VIEW3D_H, VIEW3D_W
 from stereo.tracker import (
     LEFT_ELBOW,
     LEFT_INDEX,
@@ -92,6 +93,7 @@ class VisionWorker(QThread):
     # Signals to send images and telemetry back to gui_main.py
     left_pixmap_signal = Signal(QImage)
     right_pixmap_signal = Signal(QImage)
+    view3d_pixmap_signal = Signal(QImage)
     telemetry_signal = Signal(dict)
     status_signal = Signal(str)
     uart_active_changed = Signal(bool)
@@ -151,6 +153,11 @@ class VisionWorker(QThread):
         self._recorded_frames: list[dict[str, object]] = []
         self._zero_hip_requested = False
         self._hip_zeroed = False
+        self._orbit = OrbitCamera()
+        self._debug_overlay = False
+        self._show_cameras = True
+        self._show_3d = True
+        self._view3d_size: tuple[int, int] = (VIEW3D_W, VIEW3D_H)
 
         # Keep serial port closed until Live Mode is toggled ON so Playback can use it freely.
         self.sender: AsyncArmUart | None = None
@@ -230,6 +237,53 @@ class VisionWorker(QThread):
         """Request torso-twist hip zeroing (current facing orientation -> 90 deg)."""
         with self._lock:
             self._zero_hip_requested = True
+
+    def set_view_visibility(self, *, show_cameras: bool, show_3d: bool) -> None:
+        """Control which visual streams are rendered and emitted to the GUI."""
+        with self._lock:
+            self._show_cameras = bool(show_cameras)
+            self._show_3d = bool(show_3d)
+
+    def set_view3d_aspect(self, widget_width: int, widget_height: int) -> None:
+        """Match 3D viewport render height to the live widget aspect ratio (fixed 1280px HUD width)."""
+        if widget_width <= 0 or widget_height <= 0:
+            return
+        target_h = int(round(VIEW3D_W * (float(widget_height) / float(widget_width))))
+        target_h = max(320, min(900, target_h))
+        with self._lock:
+            self._view3d_size = (VIEW3D_W, target_h)
+
+    def orbit_3d(self, dx_px: float, dy_px: float) -> None:
+        with self._lock:
+            self._orbit.orbit(dx_px, dy_px)
+
+    def pan_3d(self, dx_px: float, dy_px: float) -> None:
+        with self._lock:
+            self._orbit.pan(dx_px, dy_px)
+
+    def zoom_3d(self, factor: float) -> None:
+        with self._lock:
+            self._orbit.zoom(factor)
+
+    def set_3d_preset(self, preset: int) -> None:
+        with self._lock:
+            self._orbit.set_preset(preset)
+
+    def set_debug_overlay(self, enabled: bool) -> None:
+        with self._lock:
+            self._debug_overlay = bool(enabled)
+
+    def _snapshot_view_state(self) -> tuple[bool, bool, bool, OrbitCamera, tuple[int, int]]:
+        with self._lock:
+            orbit_copy = OrbitCamera(
+                target=self._orbit.target.copy(),
+                yaw_deg=self._orbit.yaw_deg,
+                pitch_deg=self._orbit.pitch_deg,
+                distance=self._orbit.distance,
+                fov_deg=self._orbit.fov_deg,
+                preset_name=self._orbit.preset_name,
+            )
+            return self._show_cameras, self._show_3d, self._debug_overlay, orbit_copy, self._view3d_size
 
     def start_recording(self) -> None:
         with self._lock:
@@ -370,6 +424,10 @@ class VisionWorker(QThread):
             err_frame = _placeholder_frame("Stereo cameras unavailable", str(exc))
             self._emit_frame(err_frame, self.left_pixmap_signal)
             self._emit_frame(err_frame, self.right_pixmap_signal)
+            self._emit_frame(
+                _placeholder_frame("3D Stereo View unavailable", str(exc), width=VIEW3D_W, height=VIEW3D_H),
+                self.view3d_pixmap_signal,
+            )
             return
 
         try:
@@ -389,6 +447,15 @@ class VisionWorker(QThread):
                     err_frame = _placeholder_frame("Missing calibration/stereo.npz", "Run calibrate or pass --assume-parallel")
                     self._emit_frame(err_frame, self.left_pixmap_signal)
                     self._emit_frame(err_frame, self.right_pixmap_signal)
+                    self._emit_frame(
+                        _placeholder_frame(
+                            "3D Stereo View waiting for calibration/stereo.npz",
+                            "Run calibrate or pass --assume-parallel",
+                            width=VIEW3D_W,
+                            height=VIEW3D_H,
+                        ),
+                        self.view3d_pixmap_signal,
+                    )
                     return
 
             with StereoPipeline(
@@ -441,9 +508,36 @@ class VisionWorker(QThread):
                             self._emit_status("Hip zero skipped: shoulders not visible yet.")
 
                     angles = self._apply_uart_angles(step.uart_angles)
-                    left_tile, right_tile = pipeline.render_camera_panels(frame_l, frame_r, step)
-                    self._emit_frame(left_tile, self.left_pixmap_signal)
-                    self._emit_frame(right_tile, self.right_pixmap_signal)
+                    show_cams, show_3d, debug_overlay, orbit_snap, (v3_w, v3_h) = self._snapshot_view_state()
+                    if show_cams:
+                        left_tile, right_tile = pipeline.render_camera_panels(
+                            frame_l,
+                            frame_r,
+                            step,
+                            debug_overlay=debug_overlay,
+                        )
+                        self._emit_frame(left_tile, self.left_pixmap_signal)
+                        self._emit_frame(right_tile, self.right_pixmap_signal)
+                    if show_3d:
+                        dash_state = DashboardState(
+                            orbit=orbit_snap,
+                            arm=self._arm,
+                            debug_overlay=debug_overlay,
+                            use_filter=self._use_filter,
+                        )
+                        view3d = pipeline.render_3d_panel(
+                            step,
+                            dash_state,
+                            fps=fps,
+                            uart_label=f"UART: {self._uart_status_label()}",
+                            width=v3_w,
+                            height=v3_h,
+                            footer_text=(
+                                "Drag: Orbit  |  Shift/Right-Drag: Pan  |  Scroll: Zoom  |  "
+                                "Double-Click: Reset  |  1-4: Views  |  D: Debug"
+                            ),
+                        )
+                        self._emit_frame(view3d, self.view3d_pixmap_signal)
                     self._emit_telemetry(angles, fps, step.tracking_mode)
         finally:
             cams.release()
@@ -466,6 +560,13 @@ class VisionWorker(QThread):
         last_frame_t = started
         fps = 0.0
         mono_hip_neutral: float | None = None
+        mono_3d_placeholder = _placeholder_frame(
+            "3D Stereo Visualization requires stereo mode",
+            "Run with dual cameras (--mode stereo) to view the 3D orbit rig",
+            width=VIEW3D_W,
+            height=VIEW3D_H,
+        )
+        self._emit_frame(mono_3d_placeholder, self.view3d_pixmap_signal)
         try:
             while self._run_flag:
                 ret, frame = cap.read()

@@ -371,10 +371,13 @@ def render_3d_viewport(
     hand_metrics: HandMetrics | None = None,
     log_label: str = "",
     uart_label: str = "",
+    width: int = VIEW3D_W,
+    height: int = VIEW3D_H,
+    footer_text: str | None = None,
 ) -> np.ndarray:
-    """Clean, full-width interactive 3D orbit viewport (VIEW3D_W x VIEW3D_H)."""
-    canvas = np.full((VIEW3D_H, VIEW3D_W, 3), (18, 20, 24), dtype=np.uint8)
-    proj = _Projector3D(state.orbit, VIEW3D_W, VIEW3D_H)
+    """Clean, full-width interactive 3D orbit viewport (default VIEW3D_W x VIEW3D_H)."""
+    canvas = np.full((height, width, 3), (18, 20, 24), dtype=np.uint8)
+    proj = _Projector3D(state.orbit, width, height)
 
     floor_y = 0.65
     if stereo.joints:
@@ -451,7 +454,7 @@ def render_3d_viewport(
     proj_joints.sort(key=lambda item: -item[0])
 
     for depth_v, j, ux, uy in proj_joints:
-        if not (0 <= ux < VIEW3D_W and 0 <= uy < VIEW3D_H):
+        if not (0 <= ux < width and 0 <= uy < height):
             continue
         base_r = 6 if j.index in arm_joint_set else 4
         r = max(3, min(10, int(round(base_r * 2.0 / max(depth_v, 0.5)))))
@@ -460,8 +463,8 @@ def render_3d_viewport(
 
     # Fixed-column telemetry bar at top so every value stays at the exact same pixel position.
     bar_h = 44
-    cv2.rectangle(canvas, (0, 0), (VIEW3D_W, bar_h), (12, 14, 18), cv2.FILLED)
-    cv2.line(canvas, (0, bar_h), (VIEW3D_W, bar_h), (38, 44, 54), 1)
+    cv2.rectangle(canvas, (0, 0), (width, bar_h), (12, 14, 18), cv2.FILLED)
+    cv2.line(canvas, (0, bar_h), (width, bar_h), (38, 44, 54), 1)
 
     active_arm = stereo.left_arm if state.arm == "left" else stereo.right_arm
     arm_tag = "L" if state.arm == "left" else "R"
@@ -539,9 +542,13 @@ def render_3d_viewport(
         )
 
     # Subtle 1-line bottom footer
-    cv2.rectangle(canvas, (0, VIEW3D_H - 26), (VIEW3D_W, VIEW3D_H), (12, 14, 18), cv2.FILLED)
-    footer = "Drag: Orbit  1-4: Views  R: Reset  D: Debug  F: Filter  Z: Zero Hip  I: Connect  U: UART  ESC: Quit"
-    cv2.putText(canvas, footer, (14, VIEW3D_H - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (145, 158, 172), 1, cv2.LINE_AA)
+    cv2.rectangle(canvas, (0, height - 26), (width, height), (12, 14, 18), cv2.FILLED)
+    footer = (
+        footer_text
+        if footer_text is not None
+        else "Drag: Orbit  1-4: Views  R: Reset  D: Debug  F: Filter  Z: Zero Hip  I: Connect  U: UART  ESC: Quit"
+    )
+    cv2.putText(canvas, footer, (14, height - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (145, 158, 172), 1, cv2.LINE_AA)
     right_tags = [t for t in (uart_label, log_label) if t]
     if right_tags:
         right_text = "  |  ".join(right_tags)
@@ -552,7 +559,7 @@ def render_3d_viewport(
             color = (110, 210, 245)
         else:
             color = (145, 158, 172)
-        cv2.putText(canvas, right_text, (VIEW3D_W - tw - 14, VIEW3D_H - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.38, color, 1, cv2.LINE_AA)
+        cv2.putText(canvas, right_text, (width - tw - 14, height - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.38, color, 1, cv2.LINE_AA)
 
     return canvas
 

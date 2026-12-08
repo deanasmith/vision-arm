@@ -32,7 +32,7 @@ from stereo.tracker import (
     RIGHT_THUMB,
     RIGHT_WRIST,
 )
-from stereo.viewer3d import CAM_H, CAM_W
+from stereo.viewer3d import CAM_H, CAM_W, DashboardState, VIEW3D_H, VIEW3D_W
 
 
 class _FakeSerial:
@@ -231,6 +231,9 @@ class StereoPipelineTests(unittest.TestCase):
             self.assertEqual(left_tile.shape, (CAM_H, CAM_W, 3))
             self.assertEqual(right_tile.shape, (CAM_H, CAM_W, 3))
 
+            view3d = pipeline.render_3d_panel(step, DashboardState(arm="right"), fps=30.0)
+            self.assertEqual(view3d.shape, (VIEW3D_H, VIEW3D_W, 3))
+
         self.assertTrue(pose0.closed and pose1.closed and hand0.closed and hand1.closed)
 
 
@@ -397,11 +400,17 @@ class VisionWorkerAndPlaybackTests(unittest.TestCase):
 
         args = build_arg_parser().parse_args([])
         self.assertEqual(args.mode, "stereo")
+        self.assertEqual(args.view, "split")
+        self.assertFalse(args.fullscreen)
         self.assertEqual(args.arm, "right")
         self.assertIsNone(args.port)
         self.assertEqual(args.baud, 115200)
         self.assertFalse(args.no_uart)
         self.assertFalse(args.no_uart_smooth)
+
+        args_fs = build_arg_parser().parse_args(["--view", "3d", "--fullscreen"])
+        self.assertEqual(args_fs.view, "3d")
+        self.assertTrue(args_fs.fullscreen)
 
         repo_root = Path(__file__).resolve().parents[1]
         proc = subprocess.run(
@@ -412,6 +421,8 @@ class VisionWorkerAndPlaybackTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("--mode", proc.stdout)
+        self.assertIn("--view", proc.stdout)
+        self.assertIn("--fullscreen", proc.stdout)
         self.assertIn("--arm", proc.stdout)
         self.assertIn("--port", proc.stdout)
 
@@ -428,6 +439,47 @@ class VisionWorkerAndPlaybackTests(unittest.TestCase):
             "for png in ('Idle.png', 'Recording.png', 'Replaying.png', 'Saving.png', 'recordB.png', 'saveB.png'):\n"
             "    assert not QPixmap(_asset(png)).isNull(), f'{png} failed to load'\n"
             "win = VisionControlPanel(start_worker=False, no_uart=True, worker_kwargs={'no_uart': True})\n"
+            "win.show()\n"
+            "app.processEvents()\n"
+            "# Resizable & full-screenable (not fixed-size)\n"
+            "assert win.maximumWidth() > 2000 and win.maximumHeight() > 2000\n"
+            "# Default split view shows BOTH cameras and 3D visualization simultaneously\n"
+            "assert win.view_mode == 'split'\n"
+            "assert win.cameras_container.isVisible() and win.view3d_label.isVisible()\n"
+            "assert win.worker._show_cameras and win.worker._show_3d\n"
+            "# Switch top tabs: Cameras only -> 3D only -> Split\n"
+            "win.btn_view_cameras.click()\n"
+            "assert win.view_mode == 'cameras' and win.cameras_container.isVisible() and not win.view3d_label.isVisible()\n"
+            "assert win.worker._show_cameras and not win.worker._show_3d\n"
+            "assert not win.btn_preset_top.isEnabled()\n"
+            "win.btn_view_3d.click()\n"
+            "assert win.view_mode == '3d' and not win.cameras_container.isVisible() and win.view3d_label.isVisible()\n"
+            "assert not win.worker._show_cameras and win.worker._show_3d\n"
+            "assert win.btn_preset_top.isEnabled()\n"
+            "win.btn_view_split.click()\n"
+            "assert win.view_mode == 'split' and win.cameras_container.isVisible() and win.view3d_label.isVisible()\n"
+            "# 3D orbit controls, presets, debug overlay, and image slots\n"
+            "win.btn_preset_top.click()\n"
+            "assert win.worker._orbit.preset_name == 'Top'\n"
+            "win.view3d_label.orbit_drag.emit(20.0, -10.0)\n"
+            "assert win.worker._orbit.preset_name == 'Orbit'\n"
+            "d0 = win.worker._orbit.distance\n"
+            "win.view3d_label.zoom_scroll.emit(0.90)\n"
+            "assert win.worker._orbit.distance < d0\n"
+            "win.view3d_label.reset_view.emit()\n"
+            "assert win.worker._orbit.preset_name == '3/4'\n"
+            "win.btn_debug_overlay.click()\n"
+            "assert win.worker._debug_overlay\n"
+            "from PySide6.QtGui import QImage\n"
+            "img = QImage(320, 180, QImage.Format_RGB888)\n"
+            "img.fill(0)\n"
+            "win.update_left_image(img)\n"
+            "win.update_right_image(img)\n"
+            "win.update_view3d_image(img)\n"
+            "win.toggle_fullscreen()\n"
+            "app.processEvents()\n"
+            "win.toggle_fullscreen()\n"
+            "app.processEvents()\n"
             "win.update_telemetry({\n"
             "    'angles': {'hip': 90.0, 'shoulder': 45.0, 'elbow': 60.0, 'wrist': 110.0, 'hand': 180.0},\n"
             "    'fps': 24.5, 'mode': 'STEREO', 'arm': 'right', 'uart': 'OFF', 'hip_zeroed': True,\n"

@@ -39,7 +39,13 @@ from stereo.tracker import (
     StereoPoseTracker,
     UPPER_BODY_INDICES,
 )
-from stereo.viewer3d import draw_camera_panel
+from stereo.viewer3d import (
+    DashboardState,
+    VIEW3D_H,
+    VIEW3D_W,
+    draw_camera_panel,
+    render_3d_viewport,
+)
 
 
 def extract_pose(
@@ -332,6 +338,30 @@ class StereoPipeline:
             debug_overlay=debug_overlay,
         )
         return (p0, p1) if self.rig.cam0_is_physical_left else (p1, p0)
+
+    def render_3d_panel(
+        self,
+        step: StereoStepResult,
+        state: DashboardState,
+        *,
+        fps: float,
+        uart_label: str = "",
+        width: int = VIEW3D_W,
+        height: int = VIEW3D_H,
+        footer_text: str | None = None,
+    ) -> np.ndarray:
+        """Return interactive 3D orbit viewport rendered from the latest stereo step."""
+        return render_3d_viewport(
+            self.rig,
+            step.stereo,
+            state,
+            fps=fps,
+            hand_metrics=step.hand_metrics,
+            uart_label=uart_label,
+            width=width,
+            height=height,
+            footer_text=footer_text,
+        )
 
     def close(self) -> None:
         if self._closed:

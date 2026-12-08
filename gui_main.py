@@ -8,30 +8,43 @@ import sys
 import time
 from datetime import datetime
 
-from PySide6.QtCore import Qt, Slot, QThread, QSize, Signal
-from PySide6.QtGui import QImage, QPixmap, QAction, QFontDatabase, QIcon, QKeySequence, QShortcut
+from PySide6.QtCore import QEvent, QPointF, QRect, QSize, Qt, QThread, Signal, Slot
+from PySide6.QtGui import (
+    QAction,
+    QColor,
+    QFontDatabase,
+    QIcon,
+    QImage,
+    QKeySequence,
+    QPainter,
+    QPixmap,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
     QApplication,
-    QMainWindow,
-    QLabel,
-    QHBoxLayout,
-    QVBoxLayout,
-    QPushButton,
-    QWidget,
+    QButtonGroup,
     QFileDialog,
+    QGraphicsDropShadowEffect,
+    QHBoxLayout,
+    QLabel,
     QListWidget,
     QListWidgetItem,
-    QGraphicsDropShadowEffect,
+    QMainWindow,
     QMenu,
+    QPushButton,
+    QSizePolicy,
+    QSplitter,
+    QVBoxLayout,
+    QWidget,
 )
 
 from angle_sender import (
     AngleSender,
     JOINT_IDS,
     REPLY_TIMEOUT_S,
-    SLOW_MODE,
     SLOW_GAP_S,
     SLOW_MIN_CHANGE,
+    SLOW_MODE,
 )
 from arm.uart import DEFAULT_BAUD
 from stereo.config import StereoConfig
@@ -39,6 +52,7 @@ from vision_worker import CAMERA_MODE, DEFAULT_ARM, MONO_CAMERA_INDEX, VisionWor
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_PORT: str | None = None
+VIEW_MODES = ("split", "cameras", "3d")
 
 
 def _asset(name: str) -> str:
@@ -55,6 +69,127 @@ def _finite_frame_angle(frame: dict, name: str) -> float | None:
     if not math.isfinite(val):
         return None
     return val
+
+
+class ScaledPixmapLabel(QLabel):
+    """Aspect-ratio-preserving video/canvas widget that resizes cleanly inside splitters and fullscreen."""
+
+    def __init__(
+        self,
+        placeholder: str = "",
+        parent: QWidget | None = None,
+        *,
+        horizontal_align: Qt.AlignmentFlag = Qt.AlignHCenter,
+    ):
+        super().__init__(parent)
+        self._placeholder = placeholder
+        self._horizontal_align = horizontal_align
+        self._frame_pixmap: QPixmap | None = None
+        self.setAlignment(Qt.AlignCenter)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        self.setMinimumSize(160, 100)
+
+    def set_frame_pixmap(self, pixmap: QPixmap) -> None:
+        self._frame_pixmap = pixmap
+        self.update()
+
+    def setPixmap(self, pixmap: QPixmap) -> None:  # noqa: N802 (Qt override)
+        self.set_frame_pixmap(pixmap)
+
+    def paintEvent(self, event) -> None:  # noqa: N802 (Qt override)
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor(18, 20, 24))
+        if self._frame_pixmap is not None and not self._frame_pixmap.isNull():
+            painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+            scaled_size = self._frame_pixmap.size().scaled(self.size(), Qt.KeepAspectRatio)
+            if self._horizontal_align == Qt.AlignRight:
+                x = self.width() - scaled_size.width()
+            elif self._horizontal_align == Qt.AlignLeft:
+                x = 0
+            else:
+                x = (self.width() - scaled_size.width()) // 2
+            y = (self.height() - scaled_size.height()) // 2
+            painter.drawPixmap(QRect(x, y, scaled_size.width(), scaled_size.height()), self._frame_pixmap)
+        elif self._placeholder:
+            painter.setPen(QColor(150, 162, 178))
+            painter.drawText(self.rect(), Qt.AlignCenter, self._placeholder)
+        painter.end()
+
+
+class OrbitViewportLabel(ScaledPixmapLabel):
+    """Interactive 3D orbit viewport supporting drag-orbit, shift/right-drag pan, scroll zoom, and double-click reset."""
+
+    orbit_drag = Signal(float, float)
+    pan_drag = Signal(float, float)
+    zoom_scroll = Signal(float)
+    reset_view = Signal()
+    viewport_resized = Signal(int, int)
+
+    def __init__(self, placeholder: str = "3D Stereo Visualization", parent: QWidget | None = None):
+        super().__init__(placeholder, parent)
+        self._drag_mode: str | None = None
+        self._last_pos: QPointF | None = None
+        self.setCursor(Qt.OpenHandCursor)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self.viewport_resized.emit(self.width(), self.height())
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton:
+            self._drag_mode = "pan" if (event.modifiers() & Qt.ShiftModifier) else "orbit"
+            self._last_pos = event.position()
+            self.setCursor(Qt.ClosedHandCursor)
+            event.accept()
+            return
+        if event.button() in (Qt.RightButton, Qt.MiddleButton):
+            self._drag_mode = "pan"
+            self._last_pos = event.position()
+            self.setCursor(Qt.ClosedHandCursor)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._drag_mode is not None and self._last_pos is not None:
+            pos = event.position()
+            dx = float(pos.x() - self._last_pos.x())
+            dy = float(pos.y() - self._last_pos.y())
+            self._last_pos = pos
+            if self._drag_mode == "orbit":
+                self.orbit_drag.emit(dx, dy)
+            else:
+                self.pan_drag.emit(dx, dy)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if self._drag_mode is not None:
+            self._drag_mode = None
+            self._last_pos = None
+            self.setCursor(Qt.OpenHandCursor)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton:
+            self.reset_view.emit()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        delta = event.angleDelta().y()
+        if delta > 0:
+            self.zoom_scroll.emit(0.90)
+            event.accept()
+        elif delta < 0:
+            self.zoom_scroll.emit(1.11)
+            event.accept()
+        else:
+            super().wheelEvent(event)
 
 
 class PlaybackWorker(QThread):
@@ -202,32 +337,161 @@ class VisionControlPanel(QMainWindow):
         port: str | None = DEFAULT_PORT,
         baud: int = DEFAULT_BAUD,
         no_uart: bool = False,
+        initial_view: str = "split",
         worker: VisionWorker | None = None,
         worker_kwargs: dict | None = None,
         start_worker: bool = True,
     ):
         super().__init__()
+        if initial_view not in VIEW_MODES:
+            raise ValueError(f"initial_view must be one of {VIEW_MODES}, got {initial_view!r}")
+
         self.setWindowTitle("Vision Arm")
-        self.setFixedSize(1300, 740)
+        self.setMinimumSize(1024, 680)
+        self.resize(1440, 900)
         self._port = port
         self._baud = baud
         self._no_uart = no_uart
+        self._view_mode = initial_view
         self.playback_thread: PlaybackWorker | None = None
 
-        # --- Top Cameras ----------------------------------------------------
-        self.left_label = QLabel("Left Camera")
-        self.left_label.setAlignment(Qt.AlignCenter)
-        self.left_label.setStyleSheet("background-color: black; color: white;")
-        self.left_label.setMinimumSize(1, 1)
-        self.left_label.setFixedHeight(346)
-        self.left_label.setScaledContents(True)
+        # --- Top View Bar (Tabs + 3D View Presets + Fullscreen) -------------
+        self.view_bar = QWidget()
+        self.view_bar.setFixedHeight(40)
+        self.view_bar.setStyleSheet(
+            "background-color: #141820; border-radius: 6px; color: #dbe4ee;"
+        )
 
-        self.right_label = QLabel("Right Camera")
-        self.right_label.setAlignment(Qt.AlignCenter)
-        self.right_label.setStyleSheet("background-color: black; color: white;")
-        self.right_label.setMinimumSize(1, 1)
-        self.right_label.setFixedHeight(346)
-        self.right_label.setScaledContents(True)
+        tab_style = """
+            QPushButton {
+                background-color: transparent;
+                border: 1px solid transparent;
+                border-radius: 4px;
+                color: #9aa8ba;
+                font-size: 12px;
+                font-weight: bold;
+                padding: 4px 12px;
+            }
+            QPushButton:hover {
+                background-color: #1f2733;
+                color: #eaf0f7;
+            }
+            QPushButton:checked {
+                background-color: #2c4a75;
+                border: 1px solid #4f83cc;
+                color: #ffffff;
+            }
+        """
+        tool_btn_style = """
+            QPushButton {
+                background-color: #202834;
+                border: 1px solid #354357;
+                border-radius: 4px;
+                color: #cfd9e6;
+                font-size: 11px;
+                font-weight: bold;
+                padding: 4px 9px;
+            }
+            QPushButton:hover {
+                background-color: #2b3647;
+                color: #ffffff;
+            }
+            QPushButton:checked {
+                background-color: #2c5a44;
+                border: 1px solid #52b886;
+                color: #ffffff;
+            }
+            QPushButton:disabled {
+                color: #5a6675;
+                background-color: #181e27;
+                border-color: #252d38;
+            }
+        """
+
+        self.btn_view_split = QPushButton("Split (Cameras + 3D)")
+        self.btn_view_cameras = QPushButton("Cameras")
+        self.btn_view_3d = QPushButton("3D View")
+        self.view_tab_group = QButtonGroup(self)
+        self.view_tab_group.setExclusive(True)
+        for btn in (self.btn_view_split, self.btn_view_cameras, self.btn_view_3d):
+            btn.setCheckable(True)
+            btn.setFixedHeight(28)
+            btn.setStyleSheet(tab_style)
+            self.view_tab_group.addButton(btn)
+
+        self.btn_preset_34 = QPushButton("3/4")
+        self.btn_preset_top = QPushButton("Top")
+        self.btn_preset_side = QPushButton("Side")
+        self.btn_preset_front = QPushButton("Front")
+        self.btn_preset_reset = QPushButton("Reset")
+        self.preset_buttons = (
+            (1, self.btn_preset_34),
+            (2, self.btn_preset_top),
+            (3, self.btn_preset_side),
+            (4, self.btn_preset_front),
+        )
+        for _preset, btn in self.preset_buttons:
+            btn.setFixedHeight(26)
+            btn.setStyleSheet(tool_btn_style)
+        self.btn_preset_reset.setFixedHeight(26)
+        self.btn_preset_reset.setStyleSheet(tool_btn_style)
+
+        self.btn_debug_overlay = QPushButton("Debug (D)")
+        self.btn_debug_overlay.setCheckable(True)
+        self.btn_debug_overlay.setFixedHeight(26)
+        self.btn_debug_overlay.setStyleSheet(tool_btn_style)
+
+        self.btn_fullscreen = QPushButton("Fullscreen (F11)")
+        self.btn_fullscreen.setCheckable(True)
+        self.btn_fullscreen.setFixedHeight(28)
+        self.btn_fullscreen.setStyleSheet(tool_btn_style)
+
+        view_bar_layout = QHBoxLayout(self.view_bar)
+        view_bar_layout.setContentsMargins(8, 0, 8, 0)
+        view_bar_layout.setSpacing(6)
+        view_bar_layout.addWidget(self.btn_view_split)
+        view_bar_layout.addWidget(self.btn_view_cameras)
+        view_bar_layout.addWidget(self.btn_view_3d)
+        view_bar_layout.addSpacing(12)
+        for _preset, btn in self.preset_buttons:
+            view_bar_layout.addWidget(btn)
+        view_bar_layout.addWidget(self.btn_preset_reset)
+        view_bar_layout.addWidget(self.btn_debug_overlay)
+        view_bar_layout.addStretch(1)
+        view_bar_layout.addWidget(self.btn_fullscreen)
+
+        # --- Center Visualization Workspace (Cameras + 3D Orbit View) -------
+        self.left_label = ScaledPixmapLabel("Left Camera", horizontal_align=Qt.AlignRight)
+        self.right_label = ScaledPixmapLabel("Right Camera", horizontal_align=Qt.AlignLeft)
+
+        self.cameras_container = QWidget()
+        self.cameras_container.setStyleSheet("background-color: #121418; border-radius: 4px;")
+        cam_layout = QHBoxLayout(self.cameras_container)
+        cam_layout.setContentsMargins(0, 0, 0, 0)
+        cam_layout.setSpacing(6)
+        cam_layout.addWidget(self.left_label, stretch=1)
+        cam_layout.addWidget(self.right_label, stretch=1)
+
+        self.view3d_label = OrbitViewportLabel("3D Stereo Visualization")
+
+        self.view_splitter = QSplitter(Qt.Vertical)
+        self.view_splitter.setChildrenCollapsible(False)
+        self.view_splitter.setHandleWidth(6)
+        self.view_splitter.setStyleSheet(
+            """
+            QSplitter::handle {
+                background-color: #262e3a;
+                border-radius: 2px;
+            }
+            QSplitter::handle:hover {
+                background-color: #4a86e8;
+            }
+            """
+        )
+        self.view_splitter.addWidget(self.cameras_container)
+        self.view_splitter.addWidget(self.view3d_label)
+        self.view_splitter.setStretchFactor(0, 44)
+        self.view_splitter.setStretchFactor(1, 56)
 
         # --- Live Stereo Telemetry Bar --------------------------------------
         self.telemetry_bar = QWidget()
@@ -265,29 +529,30 @@ class VisionControlPanel(QMainWindow):
         telemetry_layout.addWidget(self.telemetry_label, stretch=1)
         telemetry_layout.addWidget(self.btn_zero_hip)
 
-        # --- Bottom Left (Logo & Saved Library) -----------------------------
+        # --- Bottom Dock (Compact so cameras + 3D get full room) ------------
         self.logo_label = QLabel("Vision Arm")
         self.logo_label.setStyleSheet(
-            "font-size: 70px; letter-spacing: 15px; font-weight: bold; "
+            "font-size: 40px; letter-spacing: 8px; font-weight: bold; "
             "color: black; font-family: 'Doto';"
         )
 
         self.lib_header = QLabel("SAVED MOTION LIBRARY")
-        self.lib_header.setStyleSheet("color: black; font-size: 14px; margin-top: 10px;")
+        self.lib_header.setStyleSheet("color: black; font-size: 12px; font-weight: bold; margin-top: 2px;")
 
         self.library_list = QListWidget()
-        self.library_list.setMinimumHeight(100)
+        self.library_list.setMinimumHeight(88)
         self.library_list.setStyleSheet(
             """
             QListWidget {
                 border: 1px solid #4a86e8;
-                border-radius: 2px;
-                font-size: 14px;
-                color: #555;
+                border-radius: 3px;
+                font-size: 13px;
+                color: #444;
+                background-color: white;
             }
             QListWidget::item {
-                border-bottom: 1px solid #4a86e8;
-                padding: 10px;
+                border-bottom: 1px solid #d4e3fc;
+                padding: 6px 8px;
             }
             QListWidget::item:selected {
                 background-color: #f0f5ff;
@@ -301,35 +566,34 @@ class VisionControlPanel(QMainWindow):
         self.library_list.customContextMenuRequested.connect(self.show_context_menu)
 
         bottom_left_layout = QVBoxLayout()
+        bottom_left_layout.setContentsMargins(0, 0, 0, 0)
+        bottom_left_layout.setSpacing(4)
         bottom_left_layout.addWidget(self.logo_label)
         bottom_left_layout.addWidget(self.lib_header)
-        bottom_left_layout.addWidget(self.library_list)
-        bottom_left_layout.setSpacing(5)
+        bottom_left_layout.addWidget(self.library_list, stretch=1)
 
-        # --- Bottom Right (Description, Status & Controls) ------------------
         welcome_text = (
-            "Welcome to the capstone project { Vision-Arm } demo!\n\n"
-            "Select a saved motion sequence from the library to play it back on the "
-            "robotic arm, toggle LIVE for real-time stereo control, or record your own "
-            "custom motion and hit Save to keep it in the library."
+            "Welcome to { Vision-Arm } — select a saved motion to replay, toggle LIVE for "
+            "real-time stereo arm control, or Record & Save your own sequence."
         )
         self.desc_label = QLabel(welcome_text)
         self.desc_label.setWordWrap(True)
-        self.desc_label.setStyleSheet("font-size: 18px; color: #666; line-height: 1.4;")
+        self.desc_label.setStyleSheet("font-size: 13px; color: #555;")
 
         self.status_message_label = QLabel("")
         self.status_message_label.setWordWrap(True)
         self.status_message_label.setStyleSheet("font-size: 12px; color: #3b5998;")
 
         self.status_box = QWidget()
-        self.status_box.setFixedSize(220, 100)
-        self.status_box.setStyleSheet("background-color: #afd9e4;")
+        self.status_box.setFixedSize(180, 86)
+        self.status_box.setStyleSheet("background-color: #afd9e4; border-radius: 6px;")
 
         self.status_icon = QLabel()
         self.status_icon.setAlignment(Qt.AlignCenter)
         self._set_status_icon("Idle.png")
 
         status_layout = QVBoxLayout(self.status_box)
+        status_layout.setContentsMargins(4, 4, 4, 4)
         status_layout.addWidget(self.status_icon)
         status_layout.setAlignment(Qt.AlignCenter)
 
@@ -339,7 +603,7 @@ class VisionControlPanel(QMainWindow):
                 border: 1px solid #ddd;
                 border-radius: 8px;
                 color: #555;
-                font-size: 16px;
+                font-size: 15px;
                 font-weight: bold;
             }
             QPushButton:hover { background-color: #f9f9f9; }
@@ -347,60 +611,62 @@ class VisionControlPanel(QMainWindow):
         """
 
         self.btn_live = QPushButton("LIVE")
-        self.btn_live.setFixedSize(100, 80)
+        self.btn_live.setFixedSize(94, 76)
         self.btn_live.setCheckable(True)
         self.btn_live.setStyleSheet(self.btn_style)
 
         self.btn_start = QPushButton()
-        self.btn_start.setFixedSize(100, 80)
+        self.btn_start.setFixedSize(94, 76)
         self.btn_start.setStyleSheet(self.btn_style)
         self.btn_start.setIcon(QIcon(_asset("recordB.png")))
-        self.btn_start.setIconSize(QSize(100, 100))
+        self.btn_start.setIconSize(QSize(88, 88))
 
         self.btn_stop = QPushButton()
-        self.btn_stop.setFixedSize(100, 80)
+        self.btn_stop.setFixedSize(94, 76)
         self.btn_stop.setStyleSheet(self.btn_style)
         self.btn_stop.setEnabled(False)
         self.btn_stop.setIcon(QIcon(_asset("saveB.png")))
-        self.btn_stop.setIconSize(QSize(80, 80))
+        self.btn_stop.setIconSize(QSize(70, 70))
 
         self.btn_start.setGraphicsEffect(self._shadow())
         self.btn_stop.setGraphicsEffect(self._shadow())
         self.btn_live.setGraphicsEffect(self._shadow())
 
         controls_layout = QHBoxLayout()
+        controls_layout.setSpacing(10)
         controls_layout.addWidget(self.btn_live)
         controls_layout.addWidget(self.btn_start)
         controls_layout.addWidget(self.btn_stop)
 
         dashboard_layout = QHBoxLayout()
         dashboard_layout.addWidget(self.status_box)
-        dashboard_layout.addStretch()
+        dashboard_layout.addStretch(1)
         dashboard_layout.addLayout(controls_layout)
 
         bottom_right_layout = QVBoxLayout()
+        bottom_right_layout.setContentsMargins(0, 0, 0, 0)
+        bottom_right_layout.setSpacing(6)
         bottom_right_layout.addWidget(self.desc_label)
         bottom_right_layout.addWidget(self.status_message_label)
-        bottom_right_layout.addStretch()
+        bottom_right_layout.addStretch(1)
         bottom_right_layout.addLayout(dashboard_layout)
 
-        # --- Main Layout Assembly -------------------------------------------
-        cam_layout = QHBoxLayout()
-        cam_layout.addWidget(self.left_label, stretch=1)
-        cam_layout.addWidget(self.right_label, stretch=1)
-
-        bottom_layout = QHBoxLayout()
+        self.bottom_dock = QWidget()
+        self.bottom_dock.setFixedHeight(196)
+        bottom_layout = QHBoxLayout(self.bottom_dock)
+        bottom_layout.setContentsMargins(0, 0, 0, 0)
+        bottom_layout.setSpacing(28)
         bottom_layout.addLayout(bottom_left_layout, stretch=1)
-        bottom_layout.addSpacing(40)
         bottom_layout.addLayout(bottom_right_layout, stretch=1)
 
+        # --- Main Layout Assembly -------------------------------------------
         main_layout = QVBoxLayout()
-        main_layout.addLayout(cam_layout)
-        main_layout.addSpacing(8)
+        main_layout.setContentsMargins(16, 12, 16, 12)
+        main_layout.setSpacing(8)
+        main_layout.addWidget(self.view_bar)
+        main_layout.addWidget(self.view_splitter, stretch=1)
         main_layout.addWidget(self.telemetry_bar)
-        main_layout.addSpacing(12)
-        main_layout.addLayout(bottom_layout)
-        main_layout.setContentsMargins(30, 24, 30, 24)
+        main_layout.addWidget(self.bottom_dock)
 
         central_widget = QWidget()
         central_widget.setLayout(main_layout)
@@ -417,43 +683,139 @@ class VisionControlPanel(QMainWindow):
 
         self.worker.left_pixmap_signal.connect(self.update_left_image)
         self.worker.right_pixmap_signal.connect(self.update_right_image)
+        self.worker.view3d_pixmap_signal.connect(self.update_view3d_image)
         self.worker.telemetry_signal.connect(self.update_telemetry)
         self.worker.status_signal.connect(self.update_status_message)
         self.worker.uart_active_changed.connect(self.sync_live_button)
 
+        # Interactive 3D viewport bindings
+        self.view3d_label.orbit_drag.connect(self.worker.orbit_3d)
+        self.view3d_label.pan_drag.connect(self.worker.pan_3d)
+        self.view3d_label.zoom_scroll.connect(self.worker.zoom_3d)
+        self.view3d_label.reset_view.connect(lambda: self.worker.set_3d_preset(1))
+        self.view3d_label.viewport_resized.connect(self.worker.set_view3d_aspect)
+
+        # Top bar actions
+        self.btn_view_split.clicked.connect(lambda: self.set_view_mode("split"))
+        self.btn_view_cameras.clicked.connect(lambda: self.set_view_mode("cameras"))
+        self.btn_view_3d.clicked.connect(lambda: self.set_view_mode("3d"))
+        for preset, btn in self.preset_buttons:
+            btn.clicked.connect(lambda _checked=False, p=preset: self.worker.set_3d_preset(p))
+        self.btn_preset_reset.clicked.connect(lambda: self.worker.set_3d_preset(1))
+        self.btn_debug_overlay.toggled.connect(self.worker.set_debug_overlay)
+        self.btn_fullscreen.clicked.connect(self.toggle_fullscreen)
+
+        # Bottom actions
         self.btn_live.clicked.connect(self.live_mode)
         self.btn_start.clicked.connect(self.start_recording)
         self.btn_stop.clicked.connect(self.stop_recording)
         self.btn_zero_hip.clicked.connect(self.zero_hip)
 
+        # Keyboard shortcuts
         self._zero_shortcut = QShortcut(QKeySequence("Z"), self)
         self._zero_shortcut.activated.connect(self.zero_hip)
+        self._fullscreen_shortcut = QShortcut(QKeySequence("F11"), self)
+        self._fullscreen_shortcut.activated.connect(self.toggle_fullscreen)
+        self._esc_shortcut = QShortcut(QKeySequence("Escape"), self)
+        self._esc_shortcut.activated.connect(self._exit_fullscreen_if_active)
+        self._debug_shortcut = QShortcut(QKeySequence("D"), self)
+        self._debug_shortcut.activated.connect(self.btn_debug_overlay.toggle)
+        self._reset_3d_shortcut = QShortcut(QKeySequence("R"), self)
+        self._reset_3d_shortcut.activated.connect(lambda: self.worker.set_3d_preset(1))
+        self._preset_shortcuts = []
+        for preset in (1, 2, 3, 4):
+            sc = QShortcut(QKeySequence(str(preset)), self)
+            sc.activated.connect(lambda p=preset: self.worker.set_3d_preset(p))
+            self._preset_shortcuts.append(sc)
+
+        self.set_view_mode(initial_view)
 
         if start_worker:
             self.worker.start()
         self.load_existing_motions()
 
+    @property
+    def view_mode(self) -> str:
+        return self._view_mode
+
+    def set_view_mode(self, mode: str) -> None:
+        if mode not in VIEW_MODES:
+            raise ValueError(f"Unknown view mode {mode!r}; expected one of {VIEW_MODES}")
+        self._view_mode = mode
+        show_cameras = mode in ("split", "cameras")
+        show_3d = mode in ("split", "3d")
+
+        btn_map = {
+            "split": self.btn_view_split,
+            "cameras": self.btn_view_cameras,
+            "3d": self.btn_view_3d,
+        }
+        for key, btn in btn_map.items():
+            btn.blockSignals(True)
+            btn.setChecked(key == mode)
+            btn.blockSignals(False)
+
+        self.cameras_container.setVisible(show_cameras)
+        self.view3d_label.setVisible(show_3d)
+        if mode == "split":
+            total = max(self.view_splitter.height(), 600)
+            self.view_splitter.setSizes([int(total * 0.44), int(total * 0.56)])
+
+        for _preset, btn in self.preset_buttons:
+            btn.setEnabled(show_3d)
+        self.btn_preset_reset.setEnabled(show_3d)
+
+        self.worker.set_view_visibility(show_cameras=show_cameras, show_3d=show_3d)
+
+    def toggle_fullscreen(self) -> None:
+        if self.isFullScreen():
+            self.showNormal()
+        else:
+            self.showFullScreen()
+        self._sync_fullscreen_button()
+
+    def _exit_fullscreen_if_active(self) -> None:
+        if self.isFullScreen():
+            self.showNormal()
+            self._sync_fullscreen_button()
+
+    def _sync_fullscreen_button(self) -> None:
+        is_fs = self.isFullScreen()
+        self.btn_fullscreen.blockSignals(True)
+        self.btn_fullscreen.setChecked(is_fs)
+        self.btn_fullscreen.setText("Exit Fullscreen (F11)" if is_fs else "Fullscreen (F11)")
+        self.btn_fullscreen.blockSignals(False)
+
+    def changeEvent(self, event) -> None:  # noqa: N802 (Qt override)
+        if event.type() == QEvent.WindowStateChange:
+            self._sync_fullscreen_button()
+        super().changeEvent(event)
+
     def _shadow(self):
         shadow = QGraphicsDropShadowEffect(self)
-        shadow.setBlurRadius(15)
+        shadow.setBlurRadius(12)
         shadow.setColor(Qt.lightGray)
-        shadow.setOffset(0, 4)
+        shadow.setOffset(0, 3)
         return shadow
 
     def _set_status_icon(self, filename: str):
         pixmap = QPixmap(_asset(filename))
         if not pixmap.isNull():
-            scaled = pixmap.scaled(120, 120, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            scaled = pixmap.scaled(96, 96, Qt.KeepAspectRatio, Qt.SmoothTransformation)
             self.status_icon.setPixmap(scaled)
 
     # --- Signal Slots -------------------------------------------------------
     @Slot(QImage)
     def update_left_image(self, image: QImage):
-        self.left_label.setPixmap(QPixmap.fromImage(image))
+        self.left_label.set_frame_pixmap(QPixmap.fromImage(image))
 
     @Slot(QImage)
     def update_right_image(self, image: QImage):
-        self.right_label.setPixmap(QPixmap.fromImage(image))
+        self.right_label.set_frame_pixmap(QPixmap.fromImage(image))
+
+    @Slot(QImage)
+    def update_view3d_image(self, image: QImage):
+        self.view3d_label.set_frame_pixmap(QPixmap.fromImage(image))
 
     @Slot(dict)
     def update_telemetry(self, payload: dict):
@@ -487,7 +849,7 @@ class VisionControlPanel(QMainWindow):
         if active:
             self.btn_live.setStyleSheet(
                 "background-color: #ffcccc; border: 2px solid red; "
-                "border-radius: 8px; color: #900; font-size: 16px; font-weight: bold;"
+                "border-radius: 8px; color: #900; font-size: 15px; font-weight: bold;"
             )
         else:
             self.btn_live.setStyleSheet(self.btn_style)
@@ -638,6 +1000,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Camera tracking mode (default: stereo)",
     )
     parser.add_argument(
+        "--view",
+        choices=VIEW_MODES,
+        default="split",
+        help="Initial viewport tab: split (cameras + 3D), cameras, or 3d (default: split)",
+    )
+    parser.add_argument(
+        "--fullscreen",
+        action="store_true",
+        help="Start the GUI window in fullscreen mode",
+    )
+    parser.add_argument(
         "--mono-camera",
         type=int,
         default=MONO_CAMERA_INDEX,
@@ -732,6 +1105,7 @@ def main(argv=None):
         port=args.port,
         baud=args.baud,
         no_uart=args.no_uart,
+        initial_view=args.view,
         worker_kwargs={
             "mode": args.mode,
             "config": config,
@@ -750,7 +1124,10 @@ def main(argv=None):
             "mono_camera": args.mono_camera,
         },
     )
-    window.show()
+    if args.fullscreen:
+        window.showFullScreen()
+    else:
+        window.show()
     return app.exec()
 
 
