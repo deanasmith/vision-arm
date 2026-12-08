@@ -70,6 +70,7 @@ class PlaybackWorker(QThread):
         sender_factory=None,
     ):
         super().__init__()
+        self.setStackSize(8 * 1024 * 1024)
         self.json_file = json_file
         self.port = port
         self.baud = baud

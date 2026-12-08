@@ -49,6 +49,9 @@ DEFAULT_ARM = "right"
 DEFAULT_PORT: str | None = None
 
 _JOINT_NAMES = ("hip", "hand", "elbow", "wrist", "shoulder")
+# macOS pthreads default to a 512 KB stack; OpenBLAS dgetrf_parallel (called by
+# NumPy linalg inside StereoPoseTracker) overflows that unless >= 8 MB is set.
+_WORKER_STACK_BYTES = 8 * 1024 * 1024
 
 
 def landmark_pixels(landmarks, w: int, h: int, visibility: float) -> dict[int, tuple[float, float]]:
@@ -114,6 +117,7 @@ class VisionWorker(QThread):
         uart_factory: Callable[..., AsyncArmUart | None] | None = None,
     ):
         super().__init__()
+        self.setStackSize(_WORKER_STACK_BYTES)
         if mode not in ("stereo", "mono"):
             raise ValueError(f"mode must be 'stereo' or 'mono', got {mode!r}")
         if arm not in ("right", "left"):

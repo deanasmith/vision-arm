@@ -463,6 +463,52 @@ class VisionWorkerAndPlaybackTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
 
+    def test_vision_worker_qthread_stack_handles_openblas_and_stereo_tracker(self):
+        # Regression test for macOS arm64 SIGBUS (512 KB default QThread stack overflowed by OpenBLAS dgetrf_parallel).
+        repo_root = Path(__file__).resolve().parents[1]
+        code = (
+            "import numpy as np\n"
+            "from vision_worker import VisionWorker\n"
+            "from stereo.geometry import parallel_camera_calibration, project_points, rig_frame_from_calibration\n"
+            "from stereo.tracker import StereoPoseTracker, LEFT_SHOULDER, RIGHT_SHOULDER, RIGHT_ELBOW, RIGHT_WRIST\n"
+            "calib = parallel_camera_calibration((1280, 720), (1280, 720), baseline_m=0.36)\n"
+            "rig = rig_frame_from_calibration(calib)\n"
+            "pts_rig = {\n"
+            "    LEFT_SHOULDER: np.array([0.18, -0.10, 1.50]),\n"
+            "    RIGHT_SHOULDER: np.array([-0.18, -0.10, 1.50]),\n"
+            "    RIGHT_ELBOW: np.array([-0.18, -0.10, 1.20]),\n"
+            "    RIGHT_WRIST: np.array([-0.18, -0.35, 1.20]),\n"
+            "}\n"
+            "obs0 = {k: (*project_points(calib, rig.to_cam1(v).reshape(1, 3), 1)[0], 0.98) for k, v in pts_rig.items()}\n"
+            "obs1 = {k: (*project_points(calib, rig.to_cam1(v).reshape(1, 3), 2)[0], 0.98) for k, v in pts_rig.items()}\n"
+            "errors = []\n"
+            "class _Worker(VisionWorker):\n"
+            "    def run(self):\n"
+            "        try:\n"
+            "            tracker = StereoPoseTracker(calib)\n"
+            "            for i in range(5):\n"
+            "                res = tracker.process(obs0, obs1, timestamp=i * 0.05)\n"
+            "                assert res.right_arm.elevation_deg is not None\n"
+            "            _ = np.linalg.inv(np.eye(3))\n"
+            "        except Exception as exc:\n"
+            "            errors.append(exc)\n"
+            "w = _Worker(no_uart=True)\n"
+            "assert w.stackSize() >= 8 * 1024 * 1024\n"
+            "w.start()\n"
+            "w.wait()\n"
+            "assert not errors, errors\n"
+        )
+        env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=str(repo_root),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"rc={proc.returncode} stdout={proc.stdout}\nstderr={proc.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
+import threading
 from typing import Any
 
 import cv2
@@ -171,6 +172,12 @@ class StereoPipeline:
                 min_tracking_confidence=0.40,
             )
 
+        try:
+            cur_stack = threading.stack_size()
+            if cur_stack == 0 or cur_stack < 8 * 1024 * 1024:
+                threading.stack_size(8 * 1024 * 1024)
+        except ValueError:
+            pass
         self._pool = ThreadPoolExecutor(max_workers=2)
         self._closed = False
 
