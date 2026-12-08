@@ -640,6 +640,7 @@ class VisionWorker(QThread):
 
                 angles = self._apply_uart_angles(uart_angles)
                 vis = draw_pose_overlay(frame, draw_xy, points_3d)
+                vis = self._draw_extra_overlay(vis, draw_xy)
                 self._emit_frame(vis, self.left_pixmap_signal)
                 self._emit_frame(self._draw_angles(frame.copy(), angles), self.right_pixmap_signal)
                 self._emit_telemetry(angles, fps, "MONO" if points_3d else "NO POSE")
