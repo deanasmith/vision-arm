@@ -534,7 +534,7 @@ class VisionWorker(QThread):
                             height=v3_h,
                             footer_text=(
                                 "Drag: Orbit  |  Shift/Right-Drag: Pan  |  Scroll: Zoom  |  "
-                                "Double-Click: Reset  |  1-4: Views  |  D: Debug"
+                                "1-4/R: Views  |  Z: Zero Hip  |  U: Live  |  D: Debug"
                             ),
                         )
                         self._emit_frame(view3d, self.view3d_pixmap_signal)

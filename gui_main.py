@@ -610,7 +610,8 @@ class VisionControlPanel(QMainWindow):
             QPushButton:disabled { color: #ccc; }
         """
 
-        self.btn_live = QPushButton("LIVE")
+        self.btn_live = QPushButton("LIVE (U)")
+        self.btn_live.setToolTip("Toggle live UART streaming (U)")
         self.btn_live.setFixedSize(94, 76)
         self.btn_live.setCheckable(True)
         self.btn_live.setStyleSheet(self.btn_style)
@@ -712,6 +713,8 @@ class VisionControlPanel(QMainWindow):
         self.btn_zero_hip.clicked.connect(self.zero_hip)
 
         # Keyboard shortcuts
+        self._live_shortcut = QShortcut(QKeySequence("U"), self)
+        self._live_shortcut.activated.connect(self.btn_live.click)
         self._zero_shortcut = QShortcut(QKeySequence("Z"), self)
         self._zero_shortcut.activated.connect(self.zero_hip)
         self._fullscreen_shortcut = QShortcut(QKeySequence("F11"), self)
