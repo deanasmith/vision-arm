@@ -4,17 +4,13 @@
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 import csv
-from dataclasses import replace
 import math
 from pathlib import Path
 import sys
 import time
 
 import cv2
-import mediapipe as mp
-import numpy as np
 
 from arm.motion import JointMotionSmoother
 from arm.protocol import Joint
@@ -22,23 +18,8 @@ from arm.uart import DEFAULT_BAUD, ArmUart, AsyncArmUart, UartSelectionError, re
 from stereo.cameras import DualCameras
 from stereo.config import StereoConfig
 from stereo.geometry import StereoCalibration, parallel_camera_calibration
-from stereo.hand_tracker import (
-    StabilizedHandROI,
-    StereoHandTracker,
-    extract_hand_in_roi,
-    fuse_forearm_dir_rig,
-)
-from stereo.recorder import NUM_POSE_LANDMARKS, SessionRecorder
-from stereo.tracker import (
-    LEFT_ELBOW,
-    LEFT_SHOULDER,
-    LEFT_WRIST,
-    RIGHT_ELBOW,
-    RIGHT_SHOULDER,
-    RIGHT_WRIST,
-    StereoPoseTracker,
-    UPPER_BODY_INDICES,
-)
+from stereo.pipeline import StereoPipeline, extract_pose as _extract_pose
+from stereo.recorder import SessionRecorder
 from stereo.viewer3d import DASH_H, DASH_W, DashboardState, compose_dashboard
 
 WINDOW_NAME = "Stereo 3D Pose"
@@ -132,32 +113,6 @@ def load_or_guess_calibration(config: StereoConfig, assume_parallel: bool, sizes
     raise FileNotFoundError(
         f"Missing {path}. Run `uv run python main.py calibrate` to capture stereo pairs."
     )
-
-
-def _extract_pose(
-    pose_model,
-    frame: np.ndarray,
-) -> tuple[dict[int, tuple[float, float, float]], np.ndarray, np.ndarray]:
-    """Run MediaPipe Pose and return (upper-body obs map, full 33x3 xyv, full 33x3 world)."""
-    h, w = frame.shape[:2]
-    results = pose_model.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-
-    xyv = np.full((NUM_POSE_LANDMARKS, 3), np.nan, dtype=np.float32)
-    world = np.full((NUM_POSE_LANDMARKS, 3), np.nan, dtype=np.float32)
-    obs: dict[int, tuple[float, float, float]] = {}
-
-    if results.pose_landmarks is not None:
-        for i, lm in enumerate(results.pose_landmarks.landmark):
-            x, y, v = float(lm.x * w), float(lm.y * h), float(getattr(lm, "visibility", 1.0))
-            xyv[i] = (x, y, v)
-            if i in UPPER_BODY_INDICES and v >= 0.10:
-                obs[i] = (x, y, v)
-
-    if results.pose_world_landmarks is not None:
-        for i, lm in enumerate(results.pose_world_landmarks.landmark):
-            world[i] = (float(lm.x), float(lm.y), float(lm.z))
-
-    return obs, xyv, world
 
 
 def _fmt(val: float | None, spec: str = ".1f") -> str:
@@ -268,8 +223,6 @@ def main(argv: list[str] | None = None) -> int:
         preloaded_calib = StereoCalibration.load(calib_path)
         req_w, req_h = preloaded_calib.image_size1
 
-    mp_pose = mp.solutions.pose
-
     try:
         with DualCameras(
             config.left_camera,
@@ -294,56 +247,10 @@ def main(argv: list[str] | None = None) -> int:
                     print(exc, file=sys.stderr)
                     return 1
 
-            tracker = StereoPoseTracker(
-                calib,
-                config,
-                hip_gain=args.hip_gain,
-                hip_sign=-1.0 if args.flip_hip else 1.0,
-            )
-            hip_zeroed = False
-            hand_tracker = StereoHandTracker(
-                calib,
-                tracker.rig,
-                wrist_sign=-1.0 if args.flip_wrist else 1.0,
-            )
             state = DashboardState(arm=args.arm)
-            arm_sh, arm_el, arm_wr = (
-                (LEFT_SHOULDER, LEFT_ELBOW, LEFT_WRIST)
-                if args.arm == "left"
-                else (RIGHT_SHOULDER, RIGHT_ELBOW, RIGHT_WRIST)
-            )
+            hip_zeroed = False
             recorder = None if args.no_record else SessionRecorder(calib, log_dir="logs")
             log_label = f"REC {recorder.path.name}" if recorder is not None else ""
-
-            pose_cam0 = mp_pose.Pose(
-                model_complexity=args.model_complexity,
-                smooth_landmarks=False,
-                min_detection_confidence=0.5,
-                min_tracking_confidence=0.5,
-            )
-            pose_cam1 = mp_pose.Pose(
-                model_complexity=args.model_complexity,
-                smooth_landmarks=False,
-                min_detection_confidence=0.5,
-                min_tracking_confidence=0.5,
-            )
-            mp_hands = mp.solutions.hands
-            hands_cam0 = mp_hands.Hands(
-                static_image_mode=False,
-                max_num_hands=2,
-                model_complexity=1,
-                min_detection_confidence=0.45,
-                min_tracking_confidence=0.40,
-            )
-            hands_cam1 = mp_hands.Hands(
-                static_image_mode=False,
-                max_num_hands=2,
-                model_complexity=1,
-                min_detection_confidence=0.45,
-                min_tracking_confidence=0.40,
-            )
-            roi_stab0 = StabilizedHandROI()
-            roi_stab1 = StabilizedHandROI()
 
             cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
             cv2.resizeWindow(WINDOW_NAME, DASH_W, DASH_H)
@@ -389,8 +296,16 @@ def main(argv: list[str] | None = None) -> int:
             fps = 0.0
             last_frame_t = started
 
-            try:
-                with ThreadPoolExecutor(max_workers=2) as pool:
+            with StereoPipeline(
+                calib,
+                config,
+                arm=args.arm,
+                model_complexity=args.model_complexity,
+                hip_gain=args.hip_gain,
+                flip_hip=args.flip_hip,
+                flip_wrist=args.flip_wrist,
+            ) as pipeline:
+                try:
                     while True:
                         frame_l, frame_r, skew_ms = cams.read_synced()
                         if frame_l is None or frame_r is None:
@@ -404,101 +319,32 @@ def main(argv: list[str] | None = None) -> int:
                             inst_fps = 1.0 / dt
                             fps = inst_fps if fps == 0.0 else 0.85 * fps + 0.15 * inst_fps
 
-                        fut0 = pool.submit(_extract_pose, pose_cam0, frame_l)
-                        fut1 = pool.submit(_extract_pose, pose_cam1, frame_r)
-                        obs0, xyv0, world0 = fut0.result()
-                        obs1, xyv1, world1 = fut1.result()
-
                         t_rel = now - started
-                        stereo = tracker.process(
-                            obs0,
-                            obs1,
+                        step = pipeline.process_frames(
+                            frame_l,
+                            frame_r,
                             t_rel,
                             use_filter=state.use_filter,
-                            world_left=world0,
-                            world_right=world1,
                         )
-
-                        roi0 = roi_stab0.update(obs0, frame_l.shape[:2], t_rel, arm=args.arm)
-                        roi1 = roi_stab1.update(obs1, frame_r.shape[:2], t_rel, arm=args.arm)
-                        wr_obs0 = obs0.get(arm_wr)
-                        wr_obs1 = obs1.get(arm_wr)
-                        wr_xy0 = (float(wr_obs0[0]), float(wr_obs0[1])) if wr_obs0 is not None else None
-                        wr_xy1 = (float(wr_obs1[0]), float(wr_obs1[1])) if wr_obs1 is not None else None
-                        hfut0 = pool.submit(
-                            extract_hand_in_roi,
-                            hands_cam0,
-                            frame_l,
-                            roi0,
-                            1,
-                            pose_wrist_xy=wr_xy0,
-                            expected_arm=args.arm,
-                        )
-                        hfut1 = pool.submit(
-                            extract_hand_in_roi,
-                            hands_cam1,
-                            frame_r,
-                            roi1,
-                            2,
-                            pose_wrist_xy=wr_xy1,
-                            expected_arm=args.arm,
-                        )
-                        hand0 = hfut0.result()
-                        hand1 = hfut1.result()
-
-                        sh = stereo.joints.get(arm_sh)
-                        el = stereo.joints.get(arm_el)
-                        wr = stereo.joints.get(arm_wr)
-                        forearm_dir = fuse_forearm_dir_rig(
-                            calib,
-                            tracker.rig,
-                            stereo_el_rig=None if el is None else el.xyz_rig,
-                            stereo_wr_rig=None if wr is None else wr.xyz_rig,
-                            world_cam0=world0,
-                            world_cam1=world1,
-                            obs_cam0=obs0,
-                            obs_cam1=obs1,
-                            arm=args.arm,
-                            right_swapped=(stereo.hypothesis == "swap"),
-                        )
-                        l_sh = stereo.joints.get(LEFT_SHOULDER)
-                        r_sh = stereo.joints.get(RIGHT_SHOULDER)
-                        shoulder_line = (
-                            stereo.torso_shoulder_dir_rig
-                            if stereo.torso_shoulder_dir_rig is not None
-                            else (
-                                (l_sh.xyz_rig - r_sh.xyz_rig)
-                                if (l_sh is not None and r_sh is not None)
-                                else None
-                            )
-                        )
-                        hand_metrics = hand_tracker.update(
-                            hand0,
-                            hand1,
-                            forearm_dir_rig=forearm_dir,
-                            arm=args.arm,
-                            timestamp=t_rel,
-                            shoulder_line_rig=shoulder_line,
-                            use_filter=state.use_filter,
-                        )
+                        stereo = step.stereo
+                        hand_metrics = step.hand_metrics
+                        active_arm = step.active_arm
+                        sh = stereo.joints.get(pipeline.arm_sh)
+                        el = stereo.joints.get(pipeline.arm_el)
+                        wr = stereo.joints.get(pipeline.arm_wr)
 
                         if uart is not None and not uart.active:
                             uart.close()
                             uart = None
                             state.uart_enabled = False
 
-                        base_arm = stereo.left_arm if args.arm == "left" else stereo.right_arm
-                        active_arm = replace(
-                            base_arm,
-                            wrist_angle_deg=hand_metrics.wrist_roll_deg,
-                            hand_open_deg=hand_metrics.hand_open_deg,
-                        )
-
                         if uart is not None and uart.active and state.uart_enabled:
-                            uart.submit(active_arm.to_uart_angles())
+                            uart.submit(step.uart_angles)
 
                         if recorder is not None:
-                            recorder.append(t_rel, skew_ms, xyv0, xyv1, world0, world1, stereo)
+                            recorder.append(
+                                t_rel, skew_ms, step.xyv0, step.xyv1, step.world0, step.world1, stereo
+                            )
 
                         log.writerow(
                             [
@@ -541,16 +387,14 @@ def main(argv: list[str] | None = None) -> int:
                         else:
                             uart_label = f"UART TX {Path(uart.port).name}"
 
-                        xy0_draw = {i: (v[0], v[1]) for i, v in obs0.items() if v[2] >= 0.45}
-                        xy1_draw = {i: (v[0], v[1]) for i, v in obs1.items() if v[2] >= 0.45}
                         dashboard = compose_dashboard(
                             frame_l,
                             frame_r,
-                            xy0_draw,
-                            xy1_draw,
+                            step.xy0_draw,
+                            step.xy1_draw,
                             stereo,
                             calib,
-                            tracker.rig,
+                            pipeline.rig,
                             state,
                             fps=fps,
                             hand_metrics=hand_metrics,
@@ -577,7 +421,7 @@ def main(argv: list[str] | None = None) -> int:
                                 )
                             elif state.zero_hip_requested:
                                 state.zero_hip_requested = False
-                                neutral = tracker.zero_torso_yaw()
+                                neutral = pipeline.zero_torso_yaw()
                                 if neutral is not None:
                                     hip_zeroed = True
                                     print(f"Torso hip zeroed at {neutral:.1f}° -> 90°", file=sys.stderr)
@@ -589,7 +433,7 @@ def main(argv: list[str] | None = None) -> int:
                                     print("UART not connected — plug in cable and press I first.", file=sys.stderr)
                                 elif state.uart_enabled:
                                     if not hip_zeroed:
-                                        neutral = tracker.zero_torso_yaw()
+                                        neutral = pipeline.zero_torso_yaw()
                                         if neutral is not None:
                                             hip_zeroed = True
                                             print(f"Auto-zeroed torso hip at {neutral:.1f}° -> 90°", file=sys.stderr)
@@ -597,16 +441,12 @@ def main(argv: list[str] | None = None) -> int:
                                     print(f"UART TX enabled on {uart.port}", file=sys.stderr)
                                 else:
                                     print(f"UART TX disabled on {uart.port}", file=sys.stderr)
-            finally:
-                if recorder is not None:
-                    saved = recorder.save()
-                    if saved is not None:
-                        print(f"Saved stereo session log to {saved}", file=sys.stderr)
-                log_file.close()
-                pose_cam0.close()
-                pose_cam1.close()
-                hands_cam0.close()
-                hands_cam1.close()
+                finally:
+                    if recorder is not None:
+                        saved = recorder.save()
+                        if saved is not None:
+                            print(f"Saved stereo session log to {saved}", file=sys.stderr)
+                    log_file.close()
     finally:
         if uart is not None:
             uart.close()

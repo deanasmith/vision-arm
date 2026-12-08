@@ -1,0 +1,468 @@
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import types
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+from angle_sender import AngleSender, JOINT_IDS
+from arm.motion import JointMotionSmoother
+from arm.protocol import Joint, angle_to_ccr, encode_joint_command
+from arm.uart import ArmUart, AsyncArmUart
+from stereo.geometry import parallel_camera_calibration, project_points, rig_frame_from_calibration
+from stereo.pipeline import StereoPipeline
+from stereo.tracker import (
+    LEFT_ELBOW,
+    LEFT_HIP,
+    LEFT_INDEX,
+    LEFT_PINKY,
+    LEFT_SHOULDER,
+    LEFT_THUMB,
+    LEFT_WRIST,
+    RIGHT_ELBOW,
+    RIGHT_HIP,
+    RIGHT_INDEX,
+    RIGHT_PINKY,
+    RIGHT_SHOULDER,
+    RIGHT_THUMB,
+    RIGHT_WRIST,
+)
+from stereo.viewer3d import CAM_H, CAM_W
+
+
+class _FakeSerial:
+    def __init__(self, *, auto_ack: bool = False) -> None:
+        self.written = bytearray()
+        self._rx = bytearray()
+        self.is_open = True
+        self.closed = False
+        self.timeout = 0.01
+        self.port = "/dev/cu.fake-usbserial"
+        self._auto_ack = auto_ack
+
+    def write(self, data: bytes) -> int:
+        raw = bytes(data)
+        self.written.extend(raw)
+        if self._auto_ack and len(raw) == 3:
+            joint_id = raw[0]
+            ccr = (raw[1] << 8) | raw[2]
+            self._rx.extend(f"Joint ID is '{joint_id}'\nSetting CCR to '{ccr}'\n".encode("ascii"))
+        return len(raw)
+
+    @property
+    def in_waiting(self) -> int:
+        return len(self._rx)
+
+    def read(self, size: int = 1) -> bytes:
+        if size <= 0 or not self._rx:
+            return b""
+        chunk = bytes(self._rx[:size])
+        del self._rx[:size]
+        return chunk
+
+    def reset_input_buffer(self) -> None:
+        self._rx.clear()
+
+    def close(self) -> None:
+        self.is_open = False
+        self.closed = True
+
+
+class _StubPoseModel:
+    """Deterministic MediaPipe Pose stand-in driven by synthetic pixel/world landmarks."""
+
+    def __init__(self, pixels: dict[int, tuple[float, float, float]], w: int, h: int) -> None:
+        self._pixels = pixels
+        self._w = float(w)
+        self._h = float(h)
+        self.closed = False
+
+    def process(self, _rgb):
+        lms = []
+        for idx in range(33):
+            if idx in self._pixels:
+                x, y, vis = self._pixels[idx]
+                lms.append(types.SimpleNamespace(x=x / self._w, y=y / self._h, z=0.0, visibility=vis))
+            else:
+                lms.append(types.SimpleNamespace(x=0.0, y=0.0, z=0.0, visibility=0.0))
+        return types.SimpleNamespace(
+            pose_landmarks=types.SimpleNamespace(landmark=lms),
+            pose_world_landmarks=None,
+        )
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _StubHandsModel:
+    """Deterministic MediaPipe Hands stand-in returning an open right hand in the ROI."""
+
+    def __init__(self, *, open_hand: bool = True, handedness: str = "Right") -> None:
+        self._open_hand = open_hand
+        self._handedness = handedness
+        self.closed = False
+
+    def process(self, _rgb):
+        # 21 synthetic hand landmarks in world coordinates (meters) & normalized ROI image coords.
+        pts = np.zeros((21, 3), dtype=np.float64)
+        # Palm: wrist at origin, fingers extending upward (-Y), index on +X, pinky on -X.
+        pts[0] = [0.0, 0.0, 0.0]
+        pts[1] = [0.03, -0.02, 0.0]
+        pts[2] = [0.05, -0.05, 0.0]
+        pts[3] = [0.07, -0.08, 0.0]
+        pts[4] = [0.09, -0.10, 0.0] if self._open_hand else [0.02, -0.06, 0.0]
+        for base, x_off in ((5, 0.03), (9, 0.01), (13, -0.01), (17, -0.03)):
+            pts[base] = [x_off, -0.08, 0.0]
+            if self._open_hand:
+                pts[base + 1] = [x_off, -0.11, 0.0]
+                pts[base + 2] = [x_off, -0.14, 0.0]
+                pts[base + 3] = [x_off, -0.17, 0.0]
+            else:
+                pts[base + 1] = [x_off, -0.09, -0.02]
+                pts[base + 2] = [x_off, -0.06, -0.03]
+                pts[base + 3] = [x_off, -0.04, -0.02]
+
+        img_lms = [
+            types.SimpleNamespace(x=0.5 + float(p[0]) * 2.0, y=0.6 + float(p[1]) * 2.0, z=float(p[2]))
+            for p in pts
+        ]
+        world_lms = [
+            types.SimpleNamespace(x=float(p[0]), y=float(p[1]), z=float(p[2]))
+            for p in pts
+        ]
+        cls = types.SimpleNamespace(label=self._handedness, score=0.98)
+        return types.SimpleNamespace(
+            multi_hand_landmarks=[types.SimpleNamespace(landmark=img_lms)],
+            multi_hand_world_landmarks=[types.SimpleNamespace(landmark=world_lms)],
+            multi_handedness=[types.SimpleNamespace(classification=[cls])],
+        )
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class AngleSenderProtocolTests(unittest.TestCase):
+    def test_angle_to_ccr_matches_stm32_protocol(self):
+        for angle in (-10.0, 0.0, 9.0, 45.0, 90.0, 135.0, 180.0, 250.0):
+            self.assertEqual(AngleSender.angle_to_ccr(angle), angle_to_ccr(angle))
+        self.assertEqual(AngleSender.angle_to_ccr(0.0), 8000)
+        self.assertEqual(AngleSender.angle_to_ccr(180.0), 1600)
+
+    def test_send_joint_writes_exact_stm32_frame_and_confirms_ack(self):
+        fake = _FakeSerial(auto_ack=True)
+        sender = AngleSender(debug=False, serial_port=fake)
+        try:
+            ok = sender.send_joint("shoulder", 0.0)
+            self.assertTrue(ok)
+            ok2 = sender.send_joint("elbow", 180.0)
+            self.assertTrue(ok2)
+            self.assertEqual(
+                bytes(fake.written),
+                encode_joint_command(Joint.SHOULDER, 0.0) + encode_joint_command(Joint.ELBOW, 180.0),
+            )
+            self.assertEqual(sender.stats["ok"], 2)
+            self.assertEqual(sender.stats["mismatch"], 0)
+            self.assertEqual(sender.stats["no_reply"], 0)
+        finally:
+            sender.close()
+        self.assertTrue(fake.closed)
+
+
+class StereoPipelineTests(unittest.TestCase):
+    def setUp(self):
+        self.w, self.h = 1280, 720
+        self.calib = parallel_camera_calibration((self.w, self.h), (self.w, self.h), baseline_m=0.36)
+        self.rig = rig_frame_from_calibration(self.calib)
+
+    def _project(self, pts_rig: dict[int, np.ndarray], camera: int) -> dict[int, tuple[float, float, float]]:
+        out = {}
+        for idx, pt_rig in pts_rig.items():
+            pt_cam1 = self.rig.to_cam1(pt_rig)
+            xy = project_points(self.calib, pt_cam1.reshape(1, 3), camera)[0]
+            out[idx] = (float(xy[0]), float(xy[1]), 0.98)
+        return out
+
+    def test_pipeline_computes_five_uart_angles_and_renders_panels(self):
+        pts_rig = {
+            LEFT_SHOULDER: np.array([0.18, -0.10, 1.50]),
+            RIGHT_SHOULDER: np.array([-0.18, -0.10, 1.50]),
+            LEFT_HIP: np.array([0.14, 0.35, 1.50]),
+            RIGHT_HIP: np.array([-0.14, 0.35, 1.50]),
+            RIGHT_ELBOW: np.array([-0.18, -0.10, 1.20]),
+            RIGHT_WRIST: np.array([-0.18, -0.35, 1.20]),
+            RIGHT_INDEX: np.array([-0.18, -0.45, 1.20]),
+            RIGHT_PINKY: np.array([-0.14, -0.44, 1.20]),
+            RIGHT_THUMB: np.array([-0.25, -0.41, 1.20]),
+            LEFT_ELBOW: np.array([0.22, 0.20, 1.50]),
+            LEFT_WRIST: np.array([0.22, 0.45, 1.50]),
+        }
+        pose0 = _StubPoseModel(self._project(pts_rig, 1), self.w, self.h)
+        pose1 = _StubPoseModel(self._project(pts_rig, 2), self.w, self.h)
+        hand0, hand1 = _StubHandsModel(), _StubHandsModel()
+
+        frame_l = np.zeros((self.h, self.w, 3), dtype=np.uint8)
+        frame_r = np.zeros((self.h, self.w, 3), dtype=np.uint8)
+
+        with StereoPipeline(
+            self.calib,
+            arm="right",
+            pose_models=(pose0, pose1),
+            hand_models=(hand0, hand1),
+        ) as pipeline:
+            step = pipeline.process_frames(frame_l, frame_r, timestamp=0.1, use_filter=False)
+            self.assertEqual(step.tracking_mode, "STEREO")
+            self.assertEqual(
+                set(step.uart_angles.keys()),
+                {Joint.HIP, Joint.HAND, Joint.ELBOW, Joint.WRIST, Joint.SHOULDER},
+            )
+            self.assertAlmostEqual(step.uart_angles[Joint.HIP], 90.0, delta=2.0)
+            self.assertAlmostEqual(step.uart_angles[Joint.SHOULDER], 90.0, delta=2.0)
+            self.assertAlmostEqual(step.uart_angles[Joint.ELBOW], 90.0, delta=2.0)
+
+            neutral = pipeline.zero_torso_yaw()
+            self.assertIsNotNone(neutral)
+
+            left_tile, right_tile = pipeline.render_camera_panels(frame_l, frame_r, step)
+            self.assertEqual(left_tile.shape, (CAM_H, CAM_W, 3))
+            self.assertEqual(right_tile.shape, (CAM_H, CAM_W, 3))
+
+        self.assertTrue(pose0.closed and pose1.closed and hand0.closed and hand1.closed)
+
+
+class VisionWorkerAndPlaybackTests(unittest.TestCase):
+    def test_vision_worker_live_uart_and_recording(self):
+        from vision_worker import VisionWorker
+
+        fake = _FakeSerial(auto_ack=True)
+
+        def make_uart(port, baud, **kwargs):
+            link = ArmUart(port=fake.port, baud=baud, timeout=0.01, serial_port=fake)
+            smoother = JointMotionSmoother(speed_scale=kwargs.get("speed_scale", 1.0)) if kwargs.get("smooth") else None
+            return AsyncArmUart(link, deadband_deg=kwargs.get("deadband_deg", 1.5), smoother=smoother)
+
+        worker = VisionWorker(mode="stereo", arm="right", uart_factory=make_uart)
+
+        # Toggle LIVE on -> opens AsyncArmUart and schedules auto-zero hip.
+        self.assertTrue(worker.live_streaming(True))
+        self.assertIsNotNone(worker.sender)
+
+        worker.start_recording()
+        sample = {
+            Joint.HIP: 90.0,
+            Joint.HAND: 120.0,
+            Joint.ELBOW: 60.0,
+            Joint.WRIST: 95.0,
+            Joint.SHOULDER: 45.0,
+        }
+        worker._apply_uart_angles(sample, timestamp_iso="2026-12-08T00:00:00")
+        worker.stop_recording()
+
+        # Wait briefly for AsyncArmUart background thread to transmit the 5 joints.
+        deadline = time.monotonic() + 1.0
+        while worker.sender.sent_packets < 5 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertGreaterEqual(worker.sender.sent_packets, 5)
+
+        # Toggle LIVE off -> releases serial port cleanly.
+        self.assertFalse(worker.live_streaming(False))
+        self.assertIsNone(worker.sender)
+        self.assertTrue(fake.closed)
+
+        # Saved JSON contains all 5 joints in the expected PlaybackWorker schema.
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = os.path.join(tmp, "recorded.json")
+            self.assertTrue(worker.save_data(out_path))
+            with open(out_path, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            self.assertEqual(len(saved), 1)
+            for key in ("time", "hip", "hand", "elbow", "wrist", "shoulder"):
+                self.assertIn(key, saved[0])
+            self.assertAlmostEqual(saved[0]["shoulder"], 45.0, places=2)
+            self.assertAlmostEqual(saved[0]["elbow"], 60.0, places=2)
+
+    def test_vision_worker_no_uart_refuses_live(self):
+        from vision_worker import VisionWorker
+
+        worker = VisionWorker(mode="stereo", no_uart=True)
+        self.assertFalse(worker.live_streaming(True))
+        self.assertIsNone(worker.sender)
+
+    def test_playback_worker_skips_missing_joints_and_uses_stm32_ccr(self):
+        from gui_main import PlaybackWorker
+
+        fake = _FakeSerial(auto_ack=True)
+
+        def make_sender(port=None, baudrate=115200, debug=False):
+            return AngleSender(port=port, baudrate=baudrate, debug=debug, serial_port=fake)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            motion_path = os.path.join(tmp, "legacy.json")
+            # Partial legacy recording: only shoulder and elbow present (no hip/hand/wrist).
+            with open(motion_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    [
+                        {"time": "2026-12-08T00:00:00.000000", "shoulder": 0.0, "elbow": 180.0},
+                        {"time": "2026-12-08T00:00:00.010000", "shoulder": 90.0, "elbow": 180.0},
+                    ],
+                    f,
+                )
+
+            player = PlaybackWorker(motion_path, sender_factory=make_sender)
+            player.run()
+
+        expected = (
+            encode_joint_command(Joint.SHOULDER, 0.0)
+            + encode_joint_command(Joint.ELBOW, 180.0)
+            + encode_joint_command(Joint.SHOULDER, 90.0)
+        )
+        self.assertEqual(bytes(fake.written), expected)
+        self.assertTrue(fake.closed)
+
+    def test_playback_worker_skips_immediately_when_no_uart_connected(self):
+        from gui_main import PlaybackWorker
+
+        class _DisconnectedSender:
+            is_connected = False
+
+            def __init__(self, **_kwargs):
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        messages = []
+        with tempfile.TemporaryDirectory() as tmp:
+            motion_path = os.path.join(tmp, "long_motion.json")
+            with open(motion_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    [
+                        {"time": "2026-12-08T00:00:00.000000", "shoulder": 10.0},
+                        {"time": "2026-12-08T00:00:10.000000", "shoulder": 90.0},
+                    ],
+                    f,
+                )
+            player = PlaybackWorker(motion_path, sender_factory=_DisconnectedSender)
+            player.finished_signal.connect(messages.append)
+            t0 = time.monotonic()
+            player.run()
+            elapsed = time.monotonic() - t0
+
+        self.assertLess(elapsed, 0.5)
+        self.assertEqual(len(messages), 1)
+        self.assertIn("Playback skipped", messages[0])
+        self.assertNotIn("PASS", messages[0])
+
+    def test_playback_worker_stop_interrupts_long_sleep_promptly(self):
+        import threading
+        from PySide6.QtCore import Qt
+        from gui_main import PlaybackWorker
+
+        fake = _FakeSerial(auto_ack=True)
+
+        def make_sender(port=None, baudrate=115200, debug=False):
+            return AngleSender(port=port, baudrate=baudrate, debug=debug, serial_port=fake)
+
+        messages = []
+        with tempfile.TemporaryDirectory() as tmp:
+            motion_path = os.path.join(tmp, "slow_gap.json")
+            with open(motion_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    [
+                        {"time": "2026-12-08T00:00:00.000000", "shoulder": 10.0},
+                        {"time": "2026-12-08T00:00:05.000000", "shoulder": 90.0},
+                    ],
+                    f,
+                )
+            player = PlaybackWorker(motion_path, sender_factory=make_sender)
+            player.finished_signal.connect(messages.append, Qt.DirectConnection)
+            t = threading.Thread(target=player.run, daemon=True)
+            t0 = time.monotonic()
+            t.start()
+            time.sleep(0.15)
+            player.stop()
+            t.join(timeout=1.0)
+            elapsed = time.monotonic() - t0
+
+        self.assertFalse(t.is_alive())
+        self.assertLess(elapsed, 1.0)
+        self.assertTrue(any("PLAYBACK STOPPED" in m for m in messages), messages)
+
+    def test_gui_arg_parser_and_main_dispatch(self):
+        from gui_main import build_arg_parser
+
+        args = build_arg_parser().parse_args([])
+        self.assertEqual(args.mode, "stereo")
+        self.assertEqual(args.arm, "right")
+        self.assertIsNone(args.port)
+        self.assertEqual(args.baud, 115200)
+        self.assertFalse(args.no_uart)
+        self.assertFalse(args.no_uart_smooth)
+
+        repo_root = Path(__file__).resolve().parents[1]
+        proc = subprocess.run(
+            [sys.executable, str(repo_root / "main.py"), "gui", "--help"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("--mode", proc.stdout)
+        self.assertIn("--arm", proc.stdout)
+        self.assertIn("--port", proc.stdout)
+
+    def test_gui_window_instantiates_offscreen_and_exercises_all_controls(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        code = (
+            "import os, tempfile\n"
+            "from PySide6.QtGui import QFontDatabase, QPixmap\n"
+            "from PySide6.QtWidgets import QApplication\n"
+            "from gui_main import VisionControlPanel, _asset\n"
+            "app = QApplication([])\n"
+            "font_id = QFontDatabase.addApplicationFont(_asset('Doto-Regular.ttf'))\n"
+            "assert font_id != -1, 'Doto-Regular.ttf failed to load'\n"
+            "for png in ('Idle.png', 'Recording.png', 'Replaying.png', 'Saving.png', 'recordB.png', 'saveB.png'):\n"
+            "    assert not QPixmap(_asset(png)).isNull(), f'{png} failed to load'\n"
+            "win = VisionControlPanel(start_worker=False, no_uart=True, worker_kwargs={'no_uart': True})\n"
+            "win.update_telemetry({\n"
+            "    'angles': {'hip': 90.0, 'shoulder': 45.0, 'elbow': 60.0, 'wrist': 110.0, 'hand': 180.0},\n"
+            "    'fps': 24.5, 'mode': 'STEREO', 'arm': 'right', 'uart': 'OFF', 'hip_zeroed': True,\n"
+            "})\n"
+            "text = win.telemetry_label.text()\n"
+            "assert 'HIP  90' in text and 'SHD  45' in text and 'STEREO (R)' in text, text\n"
+            "win.live_mode(True)\n"
+            "assert not win.btn_live.isChecked()\n"
+            "win.btn_zero_hip.click()\n"
+            "assert win.worker._zero_hip_requested\n"
+            "win.start_recording()\n"
+            "assert not win.btn_start.isEnabled() and win.btn_stop.isEnabled()\n"
+            "with tempfile.TemporaryDirectory() as tmp:\n"
+            "    p = os.path.join(tmp, 'wave.json')\n"
+            "    with open(p, 'w') as f: f.write('[{\"shoulder\": 45.0}]')\n"
+            "    win.add_motion_button(p)\n"
+            "    item = win.library_list.item(win.library_list.count() - 1)\n"
+            "    assert item.text() == 'wave'\n"
+            "    win.play_motion_from_list(item)\n"
+            "    assert 'disabled' in win.status_message_label.text().lower()\n"
+            "    win.delete_motion(item)\n"
+            "    assert not os.path.exists(p)\n"
+            "win.close()\n"
+        )
+        env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=str(repo_root),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+
+
+if __name__ == "__main__":
+    unittest.main()

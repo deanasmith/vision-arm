@@ -15,14 +15,24 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("generate-board", help="Write a printable Charuco board image")
     sub.add_parser("calibrate", help="Capture Charuco views and save stereo calibration")
-    sub.add_parser("track", help="Run dual-camera 3D stereo pose tracking and send all 5 joints over UART")
+    sub.add_parser(
+        "track",
+        add_help=False,
+        help="Run dual-camera 3D stereo pose tracking and send all 5 joints over UART",
+    )
     sub.add_parser(
         "stereo",
+        add_help=False,
         help="Run dual-camera 3D stereo pose tracking and send all 5 joints over UART (same as track)",
     )
     sub.add_parser(
         "mono",
         help="Run the single-camera pose demo and send shoulder/elbow angles over UART",
+    )
+    sub.add_parser(
+        "gui",
+        add_help=False,
+        help="Launch the PySide6 desktop GUI with 3D stereo pose tracking, live UART, and motion playback",
     )
 
     args, rest = parser.parse_known_args(argv)
@@ -45,6 +55,9 @@ def main(argv: list[str] | None = None) -> int:
         sys.argv = ["pose-estimation.py", *rest]
         runpy.run_path("pose-estimation.py", run_name="__main__")
         return 0
+    if args.command == "gui":
+        from gui_main import main as gui_main
+        return gui_main(rest)
     parser.print_help()
     return 1
 
