@@ -236,6 +236,33 @@ class StereoPipelineTests(unittest.TestCase):
 
         self.assertTrue(pose0.closed and pose1.closed and hand0.closed and hand1.closed)
 
+    def test_pipeline_draw_overlay_does_not_flicker_when_3d_locked_joint_dips_below_045(self):
+        pts_rig = {
+            LEFT_SHOULDER: np.array([0.18, -0.10, 1.50]),
+            RIGHT_SHOULDER: np.array([-0.18, -0.10, 1.50]),
+            RIGHT_ELBOW: np.array([-0.18, -0.10, 1.20]),
+            RIGHT_WRIST: np.array([-0.18, -0.35, 1.20]),
+        }
+        p0 = self._project(pts_rig, 1)
+        p1 = self._project(pts_rig, 2)
+        # Simulate elbow visibility dipping below 0.45 in cam1 while still locked in 3D stereo.
+        p1[RIGHT_ELBOW] = (p1[RIGHT_ELBOW][0], p1[RIGHT_ELBOW][1], 0.36)
+        pose0 = _StubPoseModel(p0, self.w, self.h)
+        pose1 = _StubPoseModel(p1, self.w, self.h)
+        frame_l = np.zeros((self.h, self.w, 3), dtype=np.uint8)
+        frame_r = np.zeros((self.h, self.w, 3), dtype=np.uint8)
+
+        with StereoPipeline(
+            self.calib,
+            arm="right",
+            pose_models=(pose0, pose1),
+            hand_models=(_StubHandsModel(), _StubHandsModel()),
+        ) as pipeline:
+            step = pipeline.process_frames(frame_l, frame_r, timestamp=0.1, use_filter=False)
+            self.assertIn(RIGHT_ELBOW, step.stereo.joints)
+            self.assertIn(RIGHT_ELBOW, step.xy0_draw)
+            self.assertIn(RIGHT_ELBOW, step.xy1_draw)
+
 
 class VisionWorkerAndPlaybackTests(unittest.TestCase):
     def test_vision_worker_live_uart_and_recording(self):

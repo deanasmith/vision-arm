@@ -288,6 +288,23 @@ class StereoPipeline:
         )
         xy0_draw = {i: (v[0], v[1]) for i, v in obs0.items() if v[2] >= 0.45}
         xy1_draw = {i: (v[0], v[1]) for i, v in obs1.items() if v[2] >= 0.45}
+        # Keep 3D-locked joints visible on both camera overlays even when raw 2D visibility
+        # oscillates around 0.45 (use raw detection when >= 0.25, else 3D reprojection).
+        h0, w0 = frame_l.shape[:2]
+        h1, w1 = frame_r.shape[:2]
+        for idx, joint in stereo.joints.items():
+            if idx not in xy0_draw:
+                obs_v = obs0.get(idx)
+                if obs_v is not None and obs_v[2] >= 0.25:
+                    xy0_draw[idx] = (obs_v[0], obs_v[1])
+                elif 0.0 <= joint.pt1[0] < w0 and 0.0 <= joint.pt1[1] < h0:
+                    xy0_draw[idx] = joint.pt1
+            if idx not in xy1_draw:
+                obs_v = obs1.get(idx)
+                if obs_v is not None and obs_v[2] >= 0.25:
+                    xy1_draw[idx] = (obs_v[0], obs_v[1])
+                elif 0.0 <= joint.pt2[0] < w1 and 0.0 <= joint.pt2[1] < h1:
+                    xy1_draw[idx] = joint.pt2
 
         return StereoStepResult(
             stereo=stereo,
