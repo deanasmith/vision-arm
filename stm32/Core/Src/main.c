@@ -20,7 +20,6 @@
 #include <string.h>
 
 #include "stm32f0xx_hal.h"
-#include "stm32f0xx_hal_adc.h"
 #include "stm32f0xx_hal_gpio.h"
 #include "stm32f0xx_hal_gpio_ex.h"
 #include "stm32f0xx_hal_rcc.h"
