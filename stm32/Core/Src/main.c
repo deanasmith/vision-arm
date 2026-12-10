@@ -20,6 +20,7 @@
 #include <string.h>
 
 #include "stm32f0xx_hal.h"
+#include "stm32f0xx_hal_adc.h"
 #include "stm32f0xx_hal_gpio.h"
 #include "stm32f0xx_hal_gpio_ex.h"
 #include "stm32f0xx_hal_rcc.h"
@@ -138,6 +139,23 @@ int main(void)
   //   HAL_Delay(1000);
   // }
 
+  uint32_t adc_total = 0;
+  uint16_t adc_baseline = (uint16_t)HAL_ADC_GetValue(&adc_handle);
+
+  while (1) {
+    test_servos(NULL);
+
+    for (int i = 0; i < 200; i++) {
+      uint16_t adc_val = (uint16_t)HAL_ADC_GetValue(&adc_handle);
+      adc_total += adc_val - adc_baseline;
+
+      snprintf(tx_buffer, sizeof(tx_buffer), "adc_val is '%4d', adc_total is %d\n", adc_val, adc_total);
+      HAL_UART_Transmit(&uart3_handle, (uint8_t *)tx_buffer, strlen(tx_buffer), UART_DEFAULT_TIMEOUT);
+
+      HAL_Delay(1);
+    }
+  }
+
   /* Infinite loop */
   while (1)
   {
@@ -233,10 +251,14 @@ static int set_servo_from_uart(uint32_t uart_timeout)
  */
 static void test_servos(uint16_t *ccr)
 {
-  if (ccr == NULL)
-    test_ccr = (test_ccr - 500 > SERVO_MIN_CCR) ? test_ccr - 500 : SERVO_MAX_CCR;
+  // if (ccr == NULL)
+  //   test_ccr = (test_ccr - 1000 > SERVO_MIN_CCR) ? test_ccr - 1000 : SERVO_MAX_CCR;
+  // else
+  //   test_ccr = *ccr;
+  if (test_ccr == SERVO_MAX_CCR)
+    test_ccr = SERVO_MIN_CCR;
   else
-    test_ccr = *ccr;
+    test_ccr = SERVO_MAX_CCR;
 
   set_duty_cycle(&HIP_TIM_HANDLE,      test_ccr, HIP_TIM_CHANNEL);
   set_duty_cycle(&HAND_TIM_HANDLE,     test_ccr, HAND_TIM_CHANNEL);
