@@ -139,22 +139,29 @@ int main(void)
   //   HAL_Delay(1000);
   // }
 
-  uint32_t adc_total = 0;
-  uint16_t adc_baseline = (uint16_t)HAL_ADC_GetValue(&adc_handle);
-
-  while (1) {
-    test_servos(NULL);
-
-    for (int i = 0; i < 200; i++) {
-      uint16_t adc_val = (uint16_t)HAL_ADC_GetValue(&adc_handle);
-      adc_total += adc_val - adc_baseline;
-
-      snprintf(tx_buffer, sizeof(tx_buffer), "adc_val is '%4d', adc_total is %d\n", adc_val, adc_total);
-      HAL_UART_Transmit(&uart3_handle, (uint8_t *)tx_buffer, strlen(tx_buffer), UART_DEFAULT_TIMEOUT);
-
-      HAL_Delay(1);
-    }
-  }
+  // int32_t adc_total = 0;
+  // int16_t adc_baseline = 2048;
+  //
+  // while (1) {
+  //
+  //   for (int i = 0; i < 400; i++) {
+  //     int32_t adc_val = (uint32_t)HAL_ADC_GetValue(&adc_handle);
+  //     int32_t new_val = adc_val - adc_baseline;
+  //
+  //     if (new_val > 2) {
+  //       adc_total += new_val;
+  //
+  //       snprintf(tx_buffer, sizeof(tx_buffer), "new_val is '%4d', adc_val is '%4d', adc_total is %d\n", new_val, adc_val, adc_total);
+  //       HAL_UART_Transmit(&uart3_handle, (uint8_t *)tx_buffer, strlen(tx_buffer), UART_DEFAULT_TIMEOUT);
+  //     }
+  //
+  //     HAL_Delay(1);
+  //   }
+  //
+  //   set_duty_cycle(&WRIST_TIM_HANDLE, SERVO_MIN_CCR, WRIST_TIM_CHANNEL);
+  //
+  //   test_servos(NULL);
+  // }
 
   /* Infinite loop */
   while (1)

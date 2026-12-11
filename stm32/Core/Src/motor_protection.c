@@ -85,18 +85,18 @@ void ADC_ConfigChannels(void)
 
   channel_config.Rank = ADC_RANK_CHANNEL_NUMBER;
 
-  // channel_config.Channel = ADC_HIP_CHANNEL;
-  // HAL_ADC_ConfigChannel(&adc_handle, &channel_config);
-  //
+  channel_config.Channel = ADC_HIP_CHANNEL;
+  HAL_ADC_ConfigChannel(&adc_handle, &channel_config);
+
   channel_config.Channel = ADC_HAND_CHANNEL;
   HAL_ADC_ConfigChannel(&adc_handle, &channel_config);
-  //
-  // channel_config.Channel = ADC_ELBOW_CHANNEL;
-  // HAL_ADC_ConfigChannel(&adc_handle, &channel_config);
-  //
-  // channel_config.Channel = ADC_WRIST_CHANNEL;
-  // HAL_ADC_ConfigChannel(&adc_handle, &channel_config);
-  //
-  // channel_config.Channel = ADC_SHOULDER_CHANNEL;
-  // HAL_ADC_ConfigChannel(&adc_handle, &channel_config);
+
+  channel_config.Channel = ADC_ELBOW_CHANNEL;
+  HAL_ADC_ConfigChannel(&adc_handle, &channel_config);
+
+  channel_config.Channel = ADC_WRIST_CHANNEL;
+  HAL_ADC_ConfigChannel(&adc_handle, &channel_config);
+
+  channel_config.Channel = ADC_SHOULDER_CHANNEL;
+  HAL_ADC_ConfigChannel(&adc_handle, &channel_config);
 }
