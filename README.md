@@ -48,3 +48,9 @@ The GUI divides tasks between three threads. The GUI automatically stops the act
 1. Main thread: Manage windows and processing user inputs.
 2. VisionWorker thread: perform continuous video capture and MediaPipe pose extraction along with UART data transmission.
 3. PlaybackWorker thread: replay previously recorded motion data.
+
+## Parts
+
+### Servos
+- [35 kg Servo](https://www.dfrobot.com/product-2571.html)
+- [45 kg Servo](https://www.dfrobot.com/product-2572.html?gad_source=1&gad_campaignid=22388643497&gbraid=0AAAAADucPlBcGRnwF_EYCuZ0Hjel24PsI&gclid=CjwKCAiA2-7YBhAJEiwAsJQcKY1Cz2MYGvPMrQ0TYJhIebEAPZUx-Pv1b-yXTKkgBg42NAhaKrn6vhoCousQAvD_BwE)
