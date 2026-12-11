@@ -32,12 +32,18 @@ SERVO_FULL_CCR = SERVO_MIN_CCR
 
 
 class Joint(IntEnum):
-    """Joint ids in PCB header order. Values match the firmware enum."""
+    """Hardware UART joint ids matching physical servo wiring on the STM32.
+
+    The physical elbow and wrist servos are wired swapped relative to
+    ``stm32/Core/Inc/main.h`` (where ``JOINT_ELBOW=2`` and ``JOINT_WRIST=3``),
+    so logical ``WRIST`` transmits wire ID 2 and logical ``ELBOW`` transmits
+    wire ID 3.
+    """
 
     HIP = 0
     HAND = 1
-    ELBOW = 2
-    WRIST = 3
+    WRIST = 2
+    ELBOW = 3
     SHOULDER = 4
 
 

@@ -47,6 +47,7 @@ from angle_sender import (
     SLOW_MODE,
 )
 from arm.uart import DEFAULT_BAUD
+from motion_store import MotionStore
 from stereo.config import StereoConfig
 from vision_worker import CAMERA_MODE, DEFAULT_ARM, MONO_CAMERA_INDEX, VisionWorker
 
@@ -202,6 +203,7 @@ class PlaybackWorker(QThread):
         port: str | None = DEFAULT_PORT,
         baud: int = DEFAULT_BAUD,
         *,
+        store: MotionStore | None = None,
         sender_factory=None,
     ):
         super().__init__()
@@ -342,6 +344,7 @@ class VisionControlPanel(QMainWindow):
         worker: VisionWorker | None = None,
         worker_kwargs: dict | None = None,
         start_worker: bool = True,
+        store: MotionStore | None = None,
     ):
         super().__init__()
         if initial_view not in VIEW_MODES:
@@ -354,6 +357,7 @@ class VisionControlPanel(QMainWindow):
         self._baud = baud
         self._no_uart = no_uart
         self._view_mode = initial_view
+        self.store = store or MotionStore()
         self.playback_thread: PlaybackWorker | None = None
 
         # --- Top View Bar (Tabs + 3D View Presets + Fullscreen) -------------

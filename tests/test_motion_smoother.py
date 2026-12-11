@@ -76,7 +76,8 @@ class MotionSmootherTests(unittest.TestCase):
             sender.submit({Joint.ELBOW: 120.0})
             time.sleep(0.55)
 
-        elbow_ccrs = [ccr for j, ccr in fake.frames if j == int(Joint.ELBOW)]
+        self.assertEqual(int(Joint.ELBOW), 3)
+        elbow_ccrs = [ccr for j, ccr in fake.frames if j == 3]
         # Should have multiple smooth intermediate CCR steps descending from 30 deg toward 120 deg
         self.assertGreaterEqual(len(elbow_ccrs), 4)
         self.assertGreater(elbow_ccrs[0], elbow_ccrs[-1])

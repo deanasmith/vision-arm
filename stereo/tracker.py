@@ -137,11 +137,12 @@ class ArmKinematics:
     def to_uart_angles(self) -> dict[Joint, float]:
         """Map 3D arm kinematics to the 5 STM32 joint commands in [0, 180] deg.
 
-        Joint conventions match ``stm32/Core/Inc/main.h`` and ``pose-estimation.py``:
+        Joint conventions match physical servo wiring on the STM32 (wrist and
+        elbow channels are swapped relative to ``stm32/Core/Inc/main.h``):
         - ``HIP`` (0): 1:1 torso twist around neutral facing angle (0° twisted -90°, 90° neutral, 180° twisted +90°)
         - ``HAND`` (1): hand openness (0° closed fist/pinch, 180° wide open)
-        - ``ELBOW`` (2): elbow flexion angle (0° straight, 90° bent, 180° folded)
-        - ``WRIST`` (3): wrist roll around forearm (0° palm down, 90° thumb up, 180° palm up)
+        - ``WRIST`` (2): wrist roll around forearm (0° palm down, 90° thumb up, 180° palm up)
+        - ``ELBOW`` (3): elbow flexion angle (0° straight, 90° bent, 180° folded)
         - ``SHOULDER`` (4): upper-arm elevation from hanging down (0° down, 90° level, 180° up)
         """
         out: dict[Joint, float] = {}

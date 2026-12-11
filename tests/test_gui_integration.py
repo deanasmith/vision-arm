@@ -10,7 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
-from angle_sender import AngleSender, JOINT_IDS
+from angle_sender import AngleSender, JOINT_IDS, JOINT_TO_NAME, NAME_TO_JOINT
 from arm.motion import JointMotionSmoother
 from arm.protocol import Joint, angle_to_ccr, encode_joint_command
 from arm.uart import ArmUart, AsyncArmUart
@@ -153,6 +153,16 @@ class AngleSenderProtocolTests(unittest.TestCase):
         self.assertEqual(AngleSender.angle_to_ccr(0.0), 8000)
         self.assertEqual(AngleSender.angle_to_ccr(180.0), 1600)
 
+    def test_joint_id_maps_swap_wrist_and_elbow_while_preserving_names(self):
+        self.assertEqual(
+            JOINT_IDS,
+            {"hip": 0, "hand": 1, "wrist": 2, "elbow": 3, "shoulder": 4},
+        )
+        self.assertEqual(NAME_TO_JOINT["elbow"], Joint.ELBOW)
+        self.assertEqual(NAME_TO_JOINT["wrist"], Joint.WRIST)
+        self.assertEqual(JOINT_TO_NAME[Joint.ELBOW], "elbow")
+        self.assertEqual(JOINT_TO_NAME[Joint.WRIST], "wrist")
+
     def test_send_joint_writes_exact_stm32_frame_and_confirms_ack(self):
         fake = _FakeSerial(auto_ack=True)
         sender = AngleSender(debug=False, serial_port=fake)
@@ -161,11 +171,19 @@ class AngleSenderProtocolTests(unittest.TestCase):
             self.assertTrue(ok)
             ok2 = sender.send_joint("elbow", 180.0)
             self.assertTrue(ok2)
+            ok3 = sender.send_joint("wrist", 90.0)
+            self.assertTrue(ok3)
             self.assertEqual(
                 bytes(fake.written),
-                encode_joint_command(Joint.SHOULDER, 0.0) + encode_joint_command(Joint.ELBOW, 180.0),
+                bytes((0x04, 0x1F, 0x40, 0x03, 0x06, 0x40, 0x02, 0x12, 0xC0)),
             )
-            self.assertEqual(sender.stats["ok"], 2)
+            self.assertEqual(
+                bytes(fake.written),
+                encode_joint_command(Joint.SHOULDER, 0.0)
+                + encode_joint_command(Joint.ELBOW, 180.0)
+                + encode_joint_command(Joint.WRIST, 90.0),
+            )
+            self.assertEqual(sender.stats["ok"], 3)
             self.assertEqual(sender.stats["mismatch"], 0)
             self.assertEqual(sender.stats["no_reply"], 0)
         finally:
@@ -303,7 +321,16 @@ class VisionWorkerAndPlaybackTests(unittest.TestCase):
         self.assertIsNone(worker.sender)
         self.assertTrue(fake.closed)
 
-        # Saved JSON contains all 5 joints in the expected PlaybackWorker schema.
+        # Verify live UART transmitted logical elbow on wire ID 3 and logical wrist on wire ID 2.
+        frames = [
+            (fake.written[i], (fake.written[i + 1] << 8) | fake.written[i + 2])
+            for i in range(0, len(fake.written), 3)
+        ]
+        wire_by_id = dict(frames)
+        self.assertEqual(wire_by_id[3], angle_to_ccr(60.0))
+        self.assertEqual(wire_by_id[2], angle_to_ccr(95.0))
+
+        # Saved JSON contains all 5 joints in the expected PlaybackWorker schema with logical names.
         with tempfile.TemporaryDirectory() as tmp:
             out_path = os.path.join(tmp, "recorded.json")
             self.assertTrue(worker.save_data(out_path))
@@ -314,6 +341,7 @@ class VisionWorkerAndPlaybackTests(unittest.TestCase):
                 self.assertIn(key, saved[0])
             self.assertAlmostEqual(saved[0]["shoulder"], 45.0, places=2)
             self.assertAlmostEqual(saved[0]["elbow"], 60.0, places=2)
+            self.assertAlmostEqual(saved[0]["wrist"], 95.0, places=2)
 
     def test_vision_worker_no_uart_refuses_live(self):
         from vision_worker import VisionWorker
@@ -351,6 +379,38 @@ class VisionWorkerAndPlaybackTests(unittest.TestCase):
             + encode_joint_command(Joint.SHOULDER, 90.0)
         )
         self.assertEqual(bytes(fake.written), expected)
+        self.assertTrue(fake.closed)
+
+    def test_playback_worker_swaps_wrist_and_elbow_wire_ids(self):
+        from gui_main import PlaybackWorker
+
+        fake = _FakeSerial(auto_ack=True)
+
+        def make_sender(port=None, baudrate=115200, debug=False):
+            return AngleSender(port=port, baudrate=baudrate, debug=debug, serial_port=fake)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            motion_path = os.path.join(tmp, "elbow_wrist.json")
+            with open(motion_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    [{"time": "2026-12-08T00:00:00.000000", "elbow": 60.0, "wrist": 135.0}],
+                    f,
+                )
+
+            player = PlaybackWorker(motion_path, sender_factory=make_sender)
+            player.run()
+
+        frames = [
+            (fake.written[i], (fake.written[i + 1] << 8) | fake.written[i + 2])
+            for i in range(0, len(fake.written), 3)
+        ]
+        self.assertEqual(
+            dict(frames),
+            {
+                3: angle_to_ccr(60.0),   # logical elbow -> wire ID 3
+                2: angle_to_ccr(135.0),  # logical wrist -> wire ID 2
+            },
+        )
         self.assertTrue(fake.closed)
 
     def test_playback_worker_skips_immediately_when_no_uart_connected(self):

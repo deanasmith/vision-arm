@@ -109,28 +109,45 @@ class AngleToCcrTests(unittest.TestCase):
 
 
 class PacketTests(unittest.TestCase):
-    def test_joint_ids_match_firmware_enum(self):
+    def test_joint_ids_match_physical_wiring(self):
+        # Elbow (3) and wrist (2) are wired swapped relative to stm32/Core/Inc/main.h.
         self.assertEqual(
-            [Joint.HIP, Joint.HAND, Joint.ELBOW, Joint.WRIST, Joint.SHOULDER],
+            [Joint.HIP, Joint.HAND, Joint.WRIST, Joint.ELBOW, Joint.SHOULDER],
             [0, 1, 2, 3, 4],
         )
+        self.assertEqual(int(Joint.WRIST), 2)
+        self.assertEqual(int(Joint.ELBOW), 3)
 
     def test_elbow_nine_degrees_is_big_endian(self):
-        # joint 2, CCR 7680 = 0x1E00
-        self.assertEqual(encode_joint_command(Joint.ELBOW, 9), bytes((0x02, 0x1E, 0x00)))
+        # logical elbow -> wire joint 3, CCR 7680 = 0x1E00
+        self.assertEqual(encode_joint_command(Joint.ELBOW, 9), bytes((0x03, 0x1E, 0x00)))
+
+    def test_wrist_nine_degrees_uses_wire_id_two(self):
+        # logical wrist -> wire joint 2, CCR 7680 = 0x1E00
+        self.assertEqual(encode_joint_command(Joint.WRIST, 9), bytes((0x02, 0x1E, 0x00)))
 
     def test_shoulder_at_rest_is_startup_pulse(self):
         # joint 4, CCR 8000 = 0x1F40 (TIMER_DEFAULT_CCR)
         self.assertEqual(encode_joint_command(Joint.SHOULDER, 0), bytes((0x04, 0x1F, 0x40)))
 
-    def test_straight_elbow(self):
-        # joint 2, CCR 1600 = 0x0640
+    def test_straight_elbow_and_wrist(self):
+        # logical elbow -> wire joint 3, logical wrist -> wire joint 2, CCR 1600 = 0x0640
+        self.assertEqual(encode_joint_command(Joint.ELBOW, 180), bytes((0x03, 0x06, 0x40)))
+        self.assertEqual(encode_joint_command(Joint.WRIST, 180), bytes((0x02, 0x06, 0x40)))
+        self.assertEqual(encode_joint_command(3, 180), bytes((0x03, 0x06, 0x40)))
         self.assertEqual(encode_joint_command(2, 180), bytes((0x02, 0x06, 0x40)))
 
     def test_all_five_joints_encode_cleanly(self):
         # 90° -> CCR 4800 = 0x12C0
-        for joint in (Joint.HIP, Joint.HAND, Joint.ELBOW, Joint.WRIST, Joint.SHOULDER):
-            self.assertEqual(encode_joint_command(joint, 90), bytes((int(joint), 0x12, 0xC0)))
+        expected_ids = (
+            (Joint.HIP, 0x00),
+            (Joint.HAND, 0x01),
+            (Joint.WRIST, 0x02),
+            (Joint.ELBOW, 0x03),
+            (Joint.SHOULDER, 0x04),
+        )
+        for joint, wire_id in expected_ids:
+            self.assertEqual(encode_joint_command(joint, 90), bytes((wire_id, 0x12, 0xC0)))
 
     def test_rejects_unknown_joint(self):
         with self.assertRaises(ValueError):
@@ -143,7 +160,7 @@ class ArmUartTests(unittest.TestCase):
             [
                 b"Joint ID is '4' (SHOULDER)\n",
                 b"Setting CCR to '8000'\n",
-                b"Joint ID is '2' (ELBOW)\n",
+                b"Joint ID is '3' (WRIST)\n",
                 b"Setting CCR to '1600'\n",
             ]
         )
@@ -151,7 +168,7 @@ class ArmUartTests(unittest.TestCase):
         link.send_angles({Joint.SHOULDER: 0, Joint.ELBOW: 180})
         self.assertEqual(
             fake.written,
-            bytes((0x04, 0x1F, 0x40, 0x02, 0x06, 0x40)),
+            bytes((0x04, 0x1F, 0x40, 0x03, 0x06, 0x40)),
         )
         self.assertEqual(fake.lines, [])
 
@@ -160,7 +177,7 @@ class ArmUartTests(unittest.TestCase):
         link = ArmUart(serial_port=fake, timeout=0.02)
         link.send_angle(Joint.ELBOW, 9)
         link.close()
-        self.assertEqual(fake.written, bytes((0x02, 0x1E, 0x00)))
+        self.assertEqual(fake.written, bytes((0x03, 0x1E, 0x00)))
         self.assertEqual(fake.flush_calls, 0)
         self.assertTrue(fake.closed)
 
@@ -180,7 +197,7 @@ class ArmUartTests(unittest.TestCase):
         link.send_angles({Joint.SHOULDER: 90, Joint.ELBOW: 180})
         self.assertEqual(
             fake.written,
-            bytes((0x04, 0x12, 0xC0, 0x02, 0x06, 0x40)),
+            bytes((0x04, 0x12, 0xC0, 0x03, 0x06, 0x40)),
         )
 
     def test_visible_shoulder_and_elbow_are_both_written(self):
