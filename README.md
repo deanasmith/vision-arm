@@ -34,3 +34,17 @@ The following STM32 toolchain setup is for Linux systems. A Linux system is reco
 3. Create the build directory with `cmake -B build -S .`
 4. Compile the microcontroller code with `cmake --build build` (this can be skipped if you also want to flash the STM32)
 5. Flash the microcontroller with `cmake --build build --target flash`.
+
+### Graphical User Interface
+The PySide6 desktop application ('gui_main.py') combines the live camera feeds, an interactive 3D stereo visualization, motion sequence recording and saving control, and a playback library in one window.
+
+#### Controls & Features
+ **Live Mode: Toggle it on connects to the STM32 and streams joint angles in real time.
+ **Record & Save: Click the Record button to buffer timestamped joint angles in memory (works with or without Live mode active), then click Stop & Save button to store the sequence as a JSON file in the repo directory 'motions/'. 
+ **Save Motion Library & Playback: Automatically lists all JSON files in 'motions/' as a clickable item to enable replay of certain saved motion on the arm. Right-click an item to delete it. Live mode and Playback automatically hand off the shared serial port when switching between them.
+
+#### Architecture
+The GUI divides tasks between three threads. The GUI automatically stops the active worker and waits for the OS to release the USB-UART port as both live move and playback share that one port.
+1. Main thread: Manage windows and processing user inputs.
+2. VisionWorker thread: perform continuous video capture and MediaPipe pose extraction along with UART data transmission.
+3. PlaybackWorker thread: replay previously recorded motion data.
