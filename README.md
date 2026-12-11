@@ -36,12 +36,12 @@ The following STM32 toolchain setup is for Linux systems. A Linux system is reco
 5. Flash the microcontroller with `cmake --build build --target flash`.
 
 ### Graphical User Interface
-The PySide6 desktop application ('gui_main.py') combines the live camera feeds, an interactive 3D stereo visualization, motion sequence recording and saving control, and a playback library in one window.
+The PySide6 desktop application ([gui_main.py](gui_main.py)) combines the live camera feeds, an interactive 3D stereo visualization, motion sequence recording and saving control, and a playback library in one window.
 
 #### Controls & Features
- **Live Mode: Toggle it on connects to the STM32 and streams joint angles in real time.
- **Record & Save: Click the Record button to buffer timestamped joint angles in memory (works with or without Live mode active), then click Stop & Save button to store the sequence as a JSON file in the repo directory 'motions/'. 
- **Save Motion Library & Playback: Automatically lists all JSON files in 'motions/' as a clickable item to enable replay of certain saved motion on the arm. Right-click an item to delete it. Live mode and Playback automatically hand off the shared serial port when switching between them.
+- Live Mode: Toggle on to stream joint angles to the STM32 in real time.
+- Record & Save: Click the Record button to buffer timestamped joint angles in memory (works with or without Live mode active), then click Stop & Save button to store the sequence as a JSON file in the repo directory 'motions/'. 
+- Save Motion Library & Playback: Automatically lists all JSON files in 'motions/' as a clickable item to enable replay of certain saved motion on the arm. Right-click an item to delete it. Live mode and Playback automatically hand off the shared serial port when switching between them.
 
 #### Architecture
 The GUI divides tasks between three threads. The GUI automatically stops the active worker and waits for the OS to release the USB-UART port as both live move and playback share that one port.
