@@ -46,6 +46,14 @@ typedef struct {
 	Joint             joint_id;		// The target joint's ID
 } ServoCommand;
 
+typedef struct {
+	uint32_t hip_ccr;
+	uint32_t hand_ccr;
+	uint32_t elbow_ccr;
+	uint32_t wrist_ccr;
+	uint32_t shoulder_ccr;
+} JointPosition;
+
 /* Exported constants --------------------------------------------------------*/
 
 /* Exported macro ------------------------------------------------------------*/
@@ -63,8 +71,27 @@ void Error_Handler(void);
 
 #define SERVO_MAX_CCR ((uint32_t)(SERVO_MAX_DUTY_PERCENT*TIMER_ARR))
 #define SERVO_MIN_CCR ((uint32_t)(SERVO_MIN_DUTY_PERCENT*TIMER_ARR))
-#define TIMER_DEFAULT_CCR ((uint32_t)SERVO_MAX_CCR)//((uint32_t)(SERVO_MIN_DUTY_PERCENT*TIMER_ARR))
+#define TIMER_DEFAULT_CCR ((uint32_t)SERVO_MAX_CCR)
 
+#define DUTY_TO_CCR(p) ((uint32_t)(p*(SERVO_MAX_CCR - SERVO_MIN_CCR) + SERVO_MIN_CCR))
+
+// Joint CCR limits
+// The limit values were found experementally
+#define HIP_MAX_CCR      SERVO_MAX_CCR		// Fully CW
+#define HAND_MAX_CCR     SERVO_MAX_CCR		// Fully closed
+#define ELBOW_MAX_CCR    SERVO_MAX_CCR		// Fully extended
+#define WRIST_MAX_CCR    SERVO_MAX_CCR		// Thumb facing backward
+#define SHOULDER_MAX_CCR SERVO_MAX_CCR		// At side
+
+#define HIP_MIN_CCR      SERVO_MIN_CCR		// Fully CCW
+#define HAND_MIN_CCR     DUTY_TO_CCR(0.2)	// Fully open
+#define ELBOW_MIN_CCR    SERVO_MIN_CCR		// Fully contracted
+#define WRIST_MIN_CCR    SERVO_MIN_CCR		// Thumb facing forward
+#define SHOULDER_MIN_CCR SERVO_MIN_CCR		// Raised up
+
+#define HAND_LIMIT_CCR     DUTY_TO_CCR(0.84)	// Fully open without colision
+
+// UART default values
 #define UART_DEFAULT_TIMEOUT 1000000U
 
 //Pin definitions

@@ -43,8 +43,8 @@
 
 #define HIP_TIM_CHANNEL      (TIM_CHANNEL_1)
 #define HAND_TIM_CHANNEL     (TIM_CHANNEL_1)
-#define ELBOW_TIM_CHANNEL    (TIM_CHANNEL_2)
-#define WRIST_TIM_CHANNEL    (TIM_CHANNEL_3)
+#define ELBOW_TIM_CHANNEL    (TIM_CHANNEL_2)  // FIXME: This is wired as the writst. Also change in set_duty_cycle
+#define WRIST_TIM_CHANNEL    (TIM_CHANNEL_3)  // FIXME: This is wired as the elbow. Also change in set_duty_cycle
 #define SHOULDER_TIM_CHANNEL (TIM_CHANNEL_4)
 
 /* Private macro -------------------------------------------------------------*/
@@ -53,6 +53,8 @@
 UART_HandleTypeDef uart3_handle = {0};
 TIM_HandleTypeDef  tim1_handle  = {0};
 TIM_HandleTypeDef  tim3_handle  = {0};
+
+JointPosition joint_ccrs = {0};
 
 char err_message[100];
 
@@ -80,10 +82,12 @@ static void set_duty_cycle(TIM_HandleTypeDef *htim,
                            const uint32_t ccr,
                            uint32_t channel);
 
+static uint32_t get_hand_ccr(const uint32_t ccr);
+
 static int set_servo_from_uart(uint32_t uart_timeout);
 
 // Test functions
-static uint16_t test_ccr = SERVO_MAX_CCR;
+static uint16_t test_ccr = TIMER_DEFAULT_CCR;
 static void test_servos(uint16_t *ccr);
 
 /* Private user code ---------------------------------------------------------*/
@@ -111,12 +115,11 @@ int main(void)
   TIM3_Init();
   configure_timers();
 
-  HAL_TIM_PWM_Start(&tim1_handle, TIM_CHANNEL_1);
-
-  HAL_TIM_PWM_Start(&tim3_handle, TIM_CHANNEL_1);
-  HAL_TIM_PWM_Start(&tim3_handle, TIM_CHANNEL_2);
-  HAL_TIM_PWM_Start(&tim3_handle, TIM_CHANNEL_3);
-  HAL_TIM_PWM_Start(&tim3_handle, TIM_CHANNEL_4);
+  HAL_TIM_PWM_Start(&HIP_TIM_HANDLE,      HIP_TIM_CHANNEL);
+  HAL_TIM_PWM_Start(&HAND_TIM_HANDLE,     HAND_TIM_CHANNEL);
+  HAL_TIM_PWM_Start(&ELBOW_TIM_HANDLE,    ELBOW_TIM_CHANNEL);
+  HAL_TIM_PWM_Start(&WRIST_TIM_HANDLE,    WRIST_TIM_CHANNEL);
+  HAL_TIM_PWM_Start(&SHOULDER_TIM_HANDLE, SHOULDER_TIM_CHANNEL);
 
   // TODO: Send the ARR to the computer vision code on startup to let it
   // calculate duty cycle CCR values instead for faster processing
@@ -130,6 +133,7 @@ int main(void)
   // Wait at least 5 seconds for the power supply to be plugged in
   HAL_Delay(5000);
   PSU_Init();
+  HAL_Delay(1000);
 
   HAL_UART_Transmit(&uart3_handle, (uint8_t *)"Entering main loop\n", strlen("Entering main loop\n"), UART_DEFAULT_TIMEOUT);
 
@@ -257,14 +261,14 @@ static int set_servo_from_uart(uint32_t uart_timeout)
  */
 static void test_servos(uint16_t *ccr)
 {
-  // if (ccr == NULL)
-  //   test_ccr = (test_ccr - 1000 > SERVO_MIN_CCR) ? test_ccr - 1000 : SERVO_MAX_CCR;
-  // else
-  //   test_ccr = *ccr;
-  if (test_ccr == SERVO_MAX_CCR)
-    test_ccr = SERVO_MIN_CCR;
+  if (ccr == NULL)
+    test_ccr = (test_ccr - 100 > SERVO_MIN_CCR) ? test_ccr - 100 : SERVO_MAX_CCR;
   else
-    test_ccr = SERVO_MAX_CCR;
+    test_ccr = *ccr;
+  // if (test_ccr == SERVO_MAX_CCR)
+  //   test_ccr = SERVO_MIN_CCR;
+  // else
+  //   test_ccr = SERVO_MAX_CCR;
 
   set_duty_cycle(&HIP_TIM_HANDLE,      test_ccr, HIP_TIM_CHANNEL);
   set_duty_cycle(&HAND_TIM_HANDLE,     test_ccr, HAND_TIM_CHANNEL);
@@ -472,6 +476,12 @@ static void configure_timers(void)
   HAL_TIM_PWM_ConfigChannel(&ELBOW_TIM_HANDLE,    &timer_config, ELBOW_TIM_CHANNEL);
   HAL_TIM_PWM_ConfigChannel(&WRIST_TIM_HANDLE,    &timer_config, WRIST_TIM_CHANNEL);
   HAL_TIM_PWM_ConfigChannel(&SHOULDER_TIM_HANDLE, &timer_config, SHOULDER_TIM_CHANNEL);
+
+  joint_ccrs.hip_ccr      = timer_config.Pulse;
+  joint_ccrs.hand_ccr     = timer_config.Pulse;
+  joint_ccrs.elbow_ccr    = timer_config.Pulse;
+  joint_ccrs.wrist_ccr    = timer_config.Pulse;
+  joint_ccrs.shoulder_ccr = timer_config.Pulse;
 }
 
 
@@ -507,10 +517,59 @@ static void set_duty_cycle(TIM_HandleTypeDef *htim,
   TIM_OC_InitTypeDef timer_config = {0};
 
   timer_config.OCMode     = TIM_OCMODE_PWM1;
-  timer_config.Pulse      = ccr;
   timer_config.OCPolarity = TIM_OCPOLARITY_HIGH;
 
+  if (htim == &HIP_TIM_HANDLE && channel == HIP_TIM_CHANNEL) {
+    timer_config.Pulse = ccr;
+    joint_ccrs.hip_ccr = ccr;
+  }
+  else if (htim == &HAND_TIM_HANDLE && channel == HAND_TIM_CHANNEL) {
+    timer_config.Pulse = get_hand_ccr(ccr);
+    joint_ccrs.hand_ccr = ccr;
+  }
+  else if (htim == &ELBOW_TIM_HANDLE && channel == ELBOW_TIM_CHANNEL) {
+    timer_config.Pulse = ccr;
+    joint_ccrs.wrist_ccr = ccr; // FIXME: This was reversed
+  }
+  else if (htim == &WRIST_TIM_HANDLE && channel == WRIST_TIM_CHANNEL) {
+    timer_config.Pulse = ccr;
+    joint_ccrs.elbow_ccr = ccr; // FIXME: This was reversed
+  }
+  else {
+    timer_config.Pulse = ccr;
+    joint_ccrs.shoulder_ccr = ccr;
+  }
+
   HAL_TIM_PWM_ConfigChannel(htim, &timer_config, channel);
+}
+
+
+/**
+ * @brief Returns a valid duty cycle for the hand joint
+ * @param ccr The new CCR value for the hand
+ *
+ * @retval A valid duty cycle for the hand joint
+ */
+static uint32_t get_hand_ccr(const uint32_t ccr)
+{
+  bool collides_with_base = (joint_ccrs.shoulder_ccr >= DUTY_TO_CCR(0.95)
+                            && joint_ccrs.elbow_ccr > DUTY_TO_CCR(0.6))
+                         || (joint_ccrs.shoulder_ccr >= DUTY_TO_CCR(0.7)
+                            && joint_ccrs.elbow_ccr > DUTY_TO_CCR(0.95));
+
+  bool collides_with_shoulder = joint_ccrs.shoulder_ccr <= DUTY_TO_CCR(0.2)
+                             && joint_ccrs.elbow_ccr <= DUTY_TO_CCR(0.2);
+
+  if (collides_with_base && ccr < HAND_LIMIT_CCR)
+    return HAND_LIMIT_CCR;
+
+  if (collides_with_shoulder && ccr < HAND_LIMIT_CCR)
+    return HAND_LIMIT_CCR;
+
+  if (ccr < HAND_MIN_CCR)
+    return HAND_MIN_CCR;
+
+  return ccr;
 }
 
 
